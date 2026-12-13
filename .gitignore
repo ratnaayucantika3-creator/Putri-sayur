@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+.env.local
+data/database.json
+data/database.json.tmp
+data/uploads/
+data/transactions/
+data/backups/
+*.log
