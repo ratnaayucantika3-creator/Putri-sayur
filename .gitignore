@@ -10,3 +10,6 @@ data/uploads/
 data/transactions/
 data/backups/
 *.log
+.wrangler/
+.dev.vars
+
