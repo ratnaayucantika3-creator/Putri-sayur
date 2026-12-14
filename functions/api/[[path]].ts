@@ -3,6 +3,10 @@ import {
   authenticateUserInSupabase,
   createCollectionItemInSupabase,
   deleteCollectionItemInSupabase,
+  getCachedProfileFromSupabase,
+  getCachedUsers,
+  getStateEtag,
+  getStateVersion,
   HttpApiError,
   invalidateSupabaseCache,
   listCollectionFromSupabase,
@@ -14,7 +18,13 @@ import {
   type CollectionKey,
   type DeleteSnapshot,
 } from '../../server/supabaseDb';
-import type { DatabaseState, StoreProfile } from '../../shared/types';
+import { maskPasswordHash } from '../../server/passwordHash';
+import {
+  isMasterRole,
+  type DatabaseState,
+  type StoreProfile,
+  type UserAccount,
+} from '../../shared/types';
 import {
   checkWorkerSupabaseHealth,
   createEmptyWorkerDatabaseState,
@@ -50,6 +60,7 @@ const COLLECTIONS: CollectionKey[] = [
   'products',
   'departments',
   'customers',
+  'customerPrices',
   'suppliers',
   'users',
   'pics',
@@ -75,9 +86,157 @@ function summarizeRecord(collection: string, rec: Record<string, unknown> | unde
     rec.opnameNumber ||
     rec.username ||
     rec.storeName ||
+    rec.productName ||
     rec.id ||
     '';
   return label ? `${collection}: ${String(label)}` : collection;
+}
+
+function sanitizeUserForResponse(u: UserAccount): UserAccount {
+  const raw = String(u.password || '');
+  return {
+    id: u.id,
+    username: u.username,
+    password: '',
+    passwordMasked: u.passwordMasked || (raw ? maskPasswordHash(raw) : 'scrypt$••••••••'),
+    fullName: u.fullName,
+    role: u.role,
+    isActive: u.isActive !== false,
+  };
+}
+
+function sanitizeStateUsers(state: DatabaseState): DatabaseState {
+  return {
+    ...state,
+    users: (state.users || []).map(sanitizeUserForResponse),
+  };
+}
+
+function redactStateForNonMaster(state: DatabaseState): DatabaseState {
+  return {
+    ...state,
+    profile: {
+      ...state.profile,
+      initialCapital: 0,
+    },
+    paymentMethods: (state.paymentMethods || []).map((pm) => ({
+      ...pm,
+      openingBalance: 0,
+    })),
+    expenses: [],
+  };
+}
+
+async function isActorMaster(
+  sb: SupabaseClient,
+  actorUsername: string | undefined,
+  actorId: string | undefined
+): Promise<boolean> {
+  const actor = String(actorUsername || '').trim().toLowerCase();
+  const cleanId = String(actorId || '').trim();
+  const hasValidUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
+  if ((!actor || actor === 'anonymous') && !hasValidUuid) return false;
+
+  const cachedUsers = getCachedUsers();
+  if (cachedUsers) {
+    const byId = hasValidUuid ? cachedUsers.find((u) => u.id === cleanId) : undefined;
+    const byName =
+      actor && actor !== 'anonymous'
+        ? cachedUsers.find((u) => u.username.trim().toLowerCase() === actor)
+        : undefined;
+    const matched = byId || byName;
+    if (matched) return matched.isActive !== false && isMasterRole(matched.role);
+  }
+
+  if (hasValidUuid) {
+    const { data: byIdRow, error: idErr } = await sb
+      .from('app_users')
+      .select('role, is_active')
+      .eq('id', cleanId)
+      .maybeSingle();
+    if (!idErr && byIdRow) {
+      return byIdRow.is_active !== false && isMasterRole(String(byIdRow.role || ''));
+    }
+  }
+
+  if (actor && actor !== 'anonymous') {
+    const { data, error } = await sb
+      .from('app_users')
+      .select('role, is_active')
+      .ilike('username', actor)
+      .maybeSingle();
+    if (!error && data) {
+      return data.is_active !== false && isMasterRole(String(data.role || ''));
+    }
+  }
+
+  return false;
+}
+
+async function enforceSingleMasterUserRules(
+  sb: SupabaseClient,
+  actor: string,
+  actorId: string | undefined,
+  op: 'create' | 'update' | 'delete',
+  targetId?: string,
+  payload?: Record<string, unknown>
+): Promise<void> {
+  const actorIsMaster = await isActorMaster(sb, actor, actorId);
+  if (!actorIsMaster) {
+    throw new HttpApiError(
+      403,
+      'Akses ditolak: Pendaftaran akun karyawan, perubahan password, dan pengelolaan akun hanya boleh dilakukan melalui akun Master.'
+    );
+  }
+
+  const users = (await listCollectionFromSupabase(sb, 'users')) as Array<{
+    id: string;
+    role: string;
+    username: string;
+    isActive?: boolean;
+  }>;
+  const existingMasters = users.filter((u) => isMasterRole(u.role));
+
+  if (op === 'create') {
+    const requestedRole = String(payload?.role || 'Admin');
+    if (isMasterRole(requestedRole) && existingMasters.length >= 1) {
+      throw new HttpApiError(
+        409,
+        'Hanya diperbolehkan 1 akun Master di sistem! Pendaftaran karyawan baru wajib menggunakan role Admin.'
+      );
+    }
+    if (payload) {
+      payload.role = isMasterRole(requestedRole) ? 'Master' : 'Admin';
+      if (payload.isActive === undefined) payload.isActive = true;
+    }
+  } else if (op === 'update' && targetId) {
+    const target = users.find((u) => u.id === targetId);
+    if (!target) throw new HttpApiError(404, 'Akun pengguna tidak ditemukan.');
+    const targetIsMaster = isMasterRole(target.role);
+    const nextRole = payload?.role !== undefined ? String(payload.role) : target.role;
+
+    if (targetIsMaster && !isMasterRole(nextRole) && existingMasters.length <= 1) {
+      throw new HttpApiError(
+        400,
+        'Akun Master tunggal tidak dapat diturunkan rolenya. Sistem wajib memiliki 1 Master.'
+      );
+    }
+    if (targetIsMaster && payload?.isActive === false) {
+      throw new HttpApiError(400, 'Akun Master tunggal tidak dapat dinonaktifkan.');
+    }
+    if (!targetIsMaster && isMasterRole(nextRole) && existingMasters.length >= 1) {
+      throw new HttpApiError(
+        409,
+        'Hanya diperbolehkan 1 akun Master di sistem! Tidak bisa menjadikan akun lain sebagai Master.'
+      );
+    }
+  } else if (op === 'delete' && targetId) {
+    const target = users.find((u) => u.id === targetId);
+    if (target && isMasterRole(target.role) && existingMasters.length <= 1) {
+      throw new HttpApiError(400, 'Akun Master tunggal tidak boleh dihapus.');
+    }
+  }
 }
 
 function buildCorsHeaders(request: Request, runtime: RuntimeConfig): Headers {
@@ -92,8 +251,14 @@ function buildCorsHeaders(request: Request, runtime: RuntimeConfig): Headers {
   }
 
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, x-actor, x-request-id, Authorization');
-  headers.set('Access-Control-Expose-Headers', 'x-request-id, x-tx-id');
+  headers.set(
+    'Access-Control-Allow-Headers',
+    'Content-Type, x-actor, x-actor-id, x-request-id, If-None-Match, Authorization'
+  );
+  headers.set(
+    'Access-Control-Expose-Headers',
+    'x-request-id, x-tx-id, etag, x-state-version, x-finance-scope'
+  );
   return headers;
 }
 
@@ -106,7 +271,7 @@ function jsonResponse(
 ): Response {
   const headers = new Headers(corsHeaders);
   headers.set('Content-Type', 'application/json; charset=utf-8');
-  headers.set('Cache-Control', 'no-store');
+  headers.set('Cache-Control', 'no-cache');
   headers.set('x-request-id', trace.requestId);
   headers.set('x-runtime', 'cloudflare-pages-functions');
   if (extraHeaders) {
@@ -159,6 +324,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
   const cfConnectingIp = request.headers.get('cf-connecting-ip') || undefined;
   const requestId = request.headers.get('x-request-id') || cfRay || crypto.randomUUID();
   const actor = request.headers.get('x-actor') || 'anonymous';
+  const actorId = request.headers.get('x-actor-id') || undefined;
   const startedAt = performance.now();
   const trace: WorkerTraceContext = {
     requestId,
@@ -186,9 +352,6 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
   let response: Response;
 
   try {
-    // ------------------------------------------------------------------------
-    // ROOT /api & /api/health
-    // ------------------------------------------------------------------------
     if (segments.length === 0 && method === 'GET') {
       response = jsonResponse(
         {
@@ -234,50 +397,105 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         corsHeaders,
         trace
       );
-    }
-
-    // ------------------------------------------------------------------------
-    // GET /api/state
-    // ------------------------------------------------------------------------
-    else if (segments.length === 1 && segments[0] === 'state' && method === 'GET') {
+    } else if (
+      segments.length === 2 &&
+      segments[0] === 'public' &&
+      segments[1] === 'profile' &&
+      method === 'GET'
+    ) {
       const sb = requireSupabase(runtime);
-      const state = await loadStateFromSupabase(sb, runtime.db.cacheTtlMs === 0);
+      const etag = getStateEtag('profile');
 
-      logger.dbOp({
-        operation: 'GET',
-        collection: 'database_state',
-        storageMode: 'supabase',
-        trace,
-        durationMs: performance.now() - startedAt,
-        status: 200,
-        dbData: {
-          counts: {
-            users: state.users?.length || 0,
-            units: state.units.length,
-            products: state.products.length,
-            departments: state.departments.length,
-            customers: state.customers.length,
-            suppliers: state.suppliers?.length || 0,
-            pics: state.pics.length,
-            paymentMethods: state.paymentMethods.length,
-            orders: state.orders.length,
-            payments: state.payments.length,
-            purchases: state.purchases.length,
-            supplierPayments: state.supplierPayments.length,
-            expenses: state.expenses.length,
-            opnames: state.opnames.length,
+      if (runtime.db.cacheTtlMs > 0 && request.headers.get('if-none-match') === etag) {
+        const headers = new Headers(corsHeaders);
+        headers.set('ETag', etag);
+        headers.set('Cache-Control', 'no-cache');
+        headers.set('x-request-id', trace.requestId);
+        headers.set('x-state-version', String(getStateVersion()));
+        response = new Response(null, { status: 304, headers });
+      } else {
+        const fullProfile = await getCachedProfileFromSupabase(sb);
+        const publicProfile: StoreProfile = {
+          ...fullProfile,
+          initialCapital: 0,
+        };
+        logger.dbOp({
+          operation: 'GET',
+          collection: 'store_profile.public',
+          storageMode: 'supabase',
+          trace,
+          durationMs: performance.now() - startedAt,
+          status: 200,
+        });
+        response = jsonResponse(publicProfile, 200, corsHeaders, trace, {
+          ETag: etag,
+          'x-state-version': String(getStateVersion()),
+        });
+      }
+    } else if (segments.length === 1 && segments[0] === 'state' && method === 'GET') {
+      const sb = requireSupabase(runtime);
+      const forceRefresh =
+        url.searchParams.get('force') === '1' ||
+        url.searchParams.get('force') === 'true' ||
+        runtime.db.cacheTtlMs === 0;
+      if (url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true') {
+        invalidateSupabaseCache('force-refresh');
+      }
+
+      const master = await isActorMaster(sb, actor, actorId);
+      const scope: 'master' | 'admin' = master ? 'master' : 'admin';
+      const etag = getStateEtag(scope);
+
+      if (!forceRefresh && request.headers.get('if-none-match') === etag) {
+        const headers = new Headers(corsHeaders);
+        headers.set('ETag', etag);
+        headers.set('Cache-Control', 'no-cache');
+        headers.set('x-request-id', trace.requestId);
+        headers.set('x-state-version', String(getStateVersion()));
+        headers.set('x-finance-scope', scope);
+        response = new Response(null, { status: 304, headers });
+      } else {
+        const rawState = await loadStateFromSupabase(sb, forceRefresh);
+        const safeRaw = sanitizeStateUsers(rawState);
+        const state = master ? safeRaw : redactStateForNonMaster(safeRaw);
+
+        logger.dbOp({
+          operation: 'GET',
+          collection: 'database_state',
+          storageMode: 'supabase',
+          trace,
+          durationMs: performance.now() - startedAt,
+          status: 200,
+          meta: { financeAccess: scope, stateVersion: getStateVersion() },
+          dbData: {
+            counts: {
+              users: state.users?.length || 0,
+              units: state.units.length,
+              products: state.products.length,
+              departments: state.departments.length,
+              customers: state.customers.length,
+              customerPrices: state.customerPrices?.length || 0,
+              suppliers: state.suppliers?.length || 0,
+              pics: state.pics.length,
+              paymentMethods: state.paymentMethods.length,
+              orders: state.orders.length,
+              payments: state.payments.length,
+              purchases: state.purchases.length,
+              supplierPayments: state.supplierPayments.length,
+              expenses: state.expenses.length,
+              opnames: state.opnames.length,
+            },
+            storeName: state.profile.storeName,
           },
-          storeName: state.profile.storeName,
-        },
-      });
+        });
 
-      response = jsonResponse(state, 200, corsHeaders, trace);
-    }
-
-    // ------------------------------------------------------------------------
-    // POST /api/auth/login
-    // ------------------------------------------------------------------------
-    else if (
+        response = jsonResponse(state, 200, corsHeaders, trace, {
+          ETag: etag,
+          'x-state-version': String(getStateVersion()),
+          'x-finance-scope': scope,
+        });
+      }
+    } else if (
       segments.length === 2 &&
       segments[0] === 'auth' &&
       segments[1] === 'login' &&
@@ -309,12 +527,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       });
 
       response = jsonResponse({ ok: true, user }, 200, corsHeaders, trace);
-    }
-
-    // ------------------------------------------------------------------------
-    // POST /api/upload
-    // ------------------------------------------------------------------------
-    else if (segments.length === 1 && segments[0] === 'upload' && method === 'POST') {
+    } else if (segments.length === 1 && segments[0] === 'upload' && method === 'POST') {
       const sb = requireSupabase(runtime);
       const bucket = runtime.supabase.bucket;
       if (!bucket) {
@@ -364,20 +577,19 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       });
 
       response = jsonResponse({ url: publicUrl, storage: 'supabase' }, 200, corsHeaders, trace);
-    }
-
-    // ------------------------------------------------------------------------
-    // POST /api/reset
-    // ------------------------------------------------------------------------
-    else if (segments.length === 1 && segments[0] === 'reset' && method === 'POST') {
+    } else if (segments.length === 1 && segments[0] === 'reset' && method === 'POST') {
       const sb = requireSupabase(runtime);
+      const master = await isActorMaster(sb, actor, actorId);
+      if (!master) {
+        throw new HttpApiError(403, 'Akses ditolak: Reset database hanya boleh dilakukan oleh akun Master.');
+      }
       const txId = crypto.randomUUID();
       try {
         const beforeState = await loadStateFromSupabase(sb, true);
         const empty = createEmptyWorkerDatabaseState(runtime);
         empty.users = beforeState.users || empty.users;
         await syncDatabaseStateToSupabase(sb, empty, { wipeFirst: true });
-        const fresh = await loadStateFromSupabase(sb, true);
+        const fresh = sanitizeStateUsers(await loadStateFromSupabase(sb, true));
 
         const durationMs = performance.now() - startedAt;
         await recordWorkerTransaction(sb, {
@@ -404,7 +616,11 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           dbData: { reset: true, rollbackAvailable: true },
         });
 
-        response = jsonResponse(fresh, 200, corsHeaders, trace, { 'x-tx-id': txId });
+        response = jsonResponse(fresh, 200, corsHeaders, trace, {
+          'x-tx-id': txId,
+          'x-state-version': String(getStateVersion()),
+          'x-finance-scope': 'master',
+        });
       } catch (err) {
         await recordWorkerTransaction(sb, {
           txId,
@@ -419,15 +635,15 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         });
         throw err;
       }
-    }
-
-    // ------------------------------------------------------------------------
-    // PUT /api/profile
-    // ------------------------------------------------------------------------
-    else if (segments.length === 1 && segments[0] === 'profile' && method === 'PUT') {
+    } else if (segments.length === 1 && segments[0] === 'profile' && method === 'PUT') {
       const sb = requireSupabase(runtime);
       const txId = crypto.randomUUID();
       const body = (await readJsonBody(request)) as Partial<StoreProfile>;
+      const master = await isActorMaster(sb, actor, actorId);
+      if (!master) {
+        delete body.initialCapital;
+        delete body.initialCapitalDate;
+      }
 
       try {
         const { before: beforeProfile, after: afterProfile } = await updateProfileInSupabase(
@@ -463,7 +679,17 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           dbData: afterProfile,
         });
 
-        response = jsonResponse(afterProfile, 200, corsHeaders, trace, { 'x-tx-id': txId });
+        response = jsonResponse(
+          master ? afterProfile : { ...afterProfile, initialCapital: 0 },
+          200,
+          corsHeaders,
+          trace,
+          {
+            'x-tx-id': txId,
+            'x-state-version': String(getStateVersion()),
+            'x-finance-scope': master ? 'master' : 'admin',
+          }
+        );
       } catch (err) {
         await recordWorkerTransaction(sb, {
           txId,
@@ -479,12 +705,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         });
         throw err;
       }
-    }
-
-    // ------------------------------------------------------------------------
-    // TRANSACTION LEDGER, BACKUP & ROLLBACK ENDPOINTS
-    // ------------------------------------------------------------------------
-    else if (segments[0] === 'transactions') {
+    } else if (segments[0] === 'transactions') {
       const sb = requireSupabase(runtime);
 
       if (segments.length === 2 && segments[1] === 'status' && method === 'GET') {
@@ -579,11 +800,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             throw new HttpApiError(400, 'Snapshot penuh sebelum reset tidak tersedia.');
           }
           await syncDatabaseStateToSupabase(sb, snap.fullState, { wipeFirst: true });
-          restoredData = await loadStateFromSupabase(sb, true);
+          restoredData = sanitizeStateUsers(await loadStateFromSupabase(sb, true));
         } else {
           const col = target.collection as CollectionKey;
           if (!COLLECTION_SET.has(col)) {
-            throw new HttpApiError(400, `Collection "${target.collection}" tidak mendukung rollback.`);
+            throw new HttpApiError(
+              400,
+              `Collection "${target.collection}" tidak mendukung rollback.`
+            );
           }
 
           if (target.action === 'DELETE') {
@@ -602,7 +826,8 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             restoredData = r.after;
           } else if (target.action === 'CREATE') {
             const recId =
-              target.recordId || String((target.after as Record<string, unknown> | undefined)?.id || '');
+              target.recordId ||
+              String((target.after as Record<string, unknown> | undefined)?.id || '');
             if (!recId) {
               throw new HttpApiError(400, 'ID record hasil create tidak ditemukan untuk rollback.');
             }
@@ -610,7 +835,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           }
         }
 
-        invalidateSupabaseCache();
+        invalidateSupabaseCache('rollback');
 
         const durationMs = performance.now() - startedAt;
         await markWorkerTransactionRolledBack(sb, targetTxId, rollbackTxId);
@@ -651,22 +876,33 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           200,
           corsHeaders,
           trace,
-          { 'x-tx-id': rollbackTxId }
+          {
+            'x-tx-id': rollbackTxId,
+            'x-state-version': String(getStateVersion()),
+          }
         );
       } else {
         throw new HttpApiError(404, 'Endpoint transaksi tidak ditemukan.');
       }
-    }
-
-    // ------------------------------------------------------------------------
-    // COLLECTION CRUD ROUTES: /api/:collection & /api/:collection/:id
-    // ------------------------------------------------------------------------
-    else if (segments.length >= 1 && segments.length <= 2 && COLLECTION_SET.has(segments[0])) {
+    } else if (segments.length >= 1 && segments.length <= 2 && COLLECTION_SET.has(segments[0])) {
       const sb = requireSupabase(runtime);
       const key = segments[0] as CollectionKey;
 
       if (segments.length === 1 && method === 'GET') {
-        const list = await listCollectionFromSupabase(sb, key);
+        const master = await isActorMaster(sb, actor, actorId);
+        if (key === 'expenses' && !master) {
+          throw new HttpApiError(403, 'Akses ditolak: Laporan keuangan hanya untuk role Master.');
+        }
+        let list = await listCollectionFromSupabase(sb, key);
+        if (key === 'users') {
+          list = (list as UserAccount[]).map(sanitizeUserForResponse);
+        } else if (key === 'paymentMethods' && !master) {
+          list = (list as Array<Record<string, unknown>>).map((pm) => ({
+            ...pm,
+            openingBalance: 0,
+          }));
+        }
+
         logger.dbOp({
           operation: 'GET',
           collection: key,
@@ -682,11 +918,31 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const txId = crypto.randomUUID();
         const payload = await readJsonBody(request);
         try {
+          if (key === 'expenses' || key === 'paymentMethods') {
+            const master = await isActorMaster(sb, actor, actorId);
+            if (!master) {
+              throw new HttpApiError(
+                403,
+                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+              );
+            }
+          }
+          if (key === 'users') {
+            await enforceSingleMasterUserRules(sb, actor, actorId, 'create', undefined, payload);
+          }
+
           const created = (await createCollectionItemInSupabase(
             sb,
             key,
             payload
           )) as Record<string, unknown>;
+          const safeCreated =
+            key === 'users'
+              ? (sanitizeUserForResponse(created as unknown as UserAccount) as unknown as Record<
+                  string,
+                  unknown
+                >)
+              : created;
           const durationMs = performance.now() - startedAt;
           const recordId = String(created.id || '');
 
@@ -714,10 +970,13 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             status: 201,
             rowCount: 1,
             payload,
-            dbData: created,
+            dbData: safeCreated,
           });
 
-          response = jsonResponse(created, 201, corsHeaders, trace, { 'x-tx-id': txId });
+          response = jsonResponse(safeCreated, 201, corsHeaders, trace, {
+            'x-tx-id': txId,
+            'x-state-version': String(getStateVersion()),
+          });
         } catch (err) {
           await recordWorkerTransaction(sb, {
             txId,
@@ -738,12 +997,32 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const id = segments[1];
         const payload = await readJsonBody(request);
         try {
+          if (key === 'expenses' || key === 'paymentMethods') {
+            const master = await isActorMaster(sb, actor, actorId);
+            if (!master) {
+              throw new HttpApiError(
+                403,
+                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+              );
+            }
+          }
+          if (key === 'users') {
+            await enforceSingleMasterUserRules(sb, actor, actorId, 'update', id, payload);
+          }
+
           const { before: beforeRec, after: afterRec } = await updateCollectionItemInSupabase(
             sb,
             key,
             id,
             payload
           );
+          const safeAfter =
+            key === 'users'
+              ? (sanitizeUserForResponse(afterRec as unknown as UserAccount) as unknown as Record<
+                  string,
+                  unknown
+                >)
+              : afterRec;
           const durationMs = performance.now() - startedAt;
 
           await recordWorkerTransaction(sb, {
@@ -771,10 +1050,13 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             status: 200,
             rowCount: 1,
             payload,
-            dbData: { before: beforeRec, after: afterRec },
+            dbData: { before: beforeRec, after: safeAfter },
           });
 
-          response = jsonResponse(afterRec, 200, corsHeaders, trace, { 'x-tx-id': txId });
+          response = jsonResponse(safeAfter, 200, corsHeaders, trace, {
+            'x-tx-id': txId,
+            'x-state-version': String(getStateVersion()),
+          });
         } catch (err) {
           await recordWorkerTransaction(sb, {
             txId,
@@ -795,7 +1077,26 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const txId = crypto.randomUUID();
         const id = segments[1];
         try {
+          if (key === 'expenses' || key === 'paymentMethods') {
+            const master = await isActorMaster(sb, actor, actorId);
+            if (!master) {
+              throw new HttpApiError(
+                403,
+                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+              );
+            }
+          }
+          if (key === 'users') {
+            await enforceSingleMasterUserRules(sb, actor, actorId, 'delete', id);
+          }
+
           const { snapshot } = await deleteCollectionItemInSupabase(sb, key, id);
+          const safeItem =
+            key === 'users'
+              ? (sanitizeUserForResponse(
+                  snapshot.record as unknown as UserAccount
+                ) as unknown as Record<string, unknown>)
+              : snapshot.record;
           const durationMs = performance.now() - startedAt;
           const cascadeNote = snapshot.cascadedPayments?.length
             ? ` (+ ${snapshot.cascadedPayments.length} pembayaran)`
@@ -830,11 +1131,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           });
 
           response = jsonResponse(
-            { deleted: true, txId, item: snapshot.record },
+            { deleted: true, txId, item: safeItem },
             200,
             corsHeaders,
             trace,
-            { 'x-tx-id': txId }
+            {
+              'x-tx-id': txId,
+              'x-state-version': String(getStateVersion()),
+            }
           );
         } catch (err) {
           await recordWorkerTransaction(sb, {

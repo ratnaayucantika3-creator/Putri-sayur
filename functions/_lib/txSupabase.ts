@@ -159,7 +159,6 @@ export async function markWorkerTransactionRolledBack(
       })
       .eq('tx_id', txId);
   } catch {
-    // Non-fatal if audit table not yet installed
   }
 }
 
@@ -287,7 +286,6 @@ export async function getWorkerTransactionById(
     return mapRowToEntry(data as Record<string, unknown>, true);
   }
 
-  // Fallback: search archived gzip backups in Supabase Storage so archived deletes can still be rolled back
   const bucket = runtime.supabase.bucket;
   if (!bucket) return null;
   const backups = await listWorkerBackupArchives(sb, runtime);
@@ -303,7 +301,6 @@ export async function getWorkerTransactionById(
       const found = (parsed.entries || []).find((e) => e.txId === txId);
       if (found) return found;
     } catch {
-      // Ignore unreadable archive
     }
   }
 
@@ -331,14 +328,12 @@ export async function getWorkerTransactionSystemStatus(
 
     if (!countRes.error && typeof countRes.count === 'number') {
       activeEntryCount = countRes.count;
-      // Approximate JSON row footprint (~1.4 KB average with snapshots)
       estimatedLedgerBytes = activeEntryCount * 1400;
     }
     if (!oldestRes.error && oldestRes.data?.created_at) {
       oldestEntryTimestamp = String(oldestRes.data.created_at);
     }
   } catch {
-    // Table may not exist yet
   }
 
   const oldestEntryAgeDays = oldestEntryTimestamp
@@ -351,7 +346,6 @@ export async function getWorkerTransactionSystemStatus(
   const backups = await listWorkerBackupArchives(sb, runtime);
   const totalBackupBytes = backups.reduce((acc, b) => acc + (b.sizeBytes || 0), 0);
 
-  // Supabase Free Storage quota reference (1 GB) for visual indicator on serverless runtime
   const cloudQuotaBytes = 1024 * 1024 * 1024;
   const usedBytes = estimatedLedgerBytes + totalBackupBytes;
   const usedPercent = Math.min(Math.round((usedBytes / cloudQuotaBytes) * 10000) / 100, 100);
@@ -460,7 +454,6 @@ export async function runWorkerTransactionBackup(
     idx[filename] = info;
     await writeBackupIndexToStorage(sb, bucket, idx);
   } catch {
-    // Non-fatal if metadata index fails
   }
 
   const prune = Boolean(options?.pruneAfterManual);
@@ -489,7 +482,6 @@ export async function downloadWorkerBackupArchive(
   const bucket = runtime.supabase.bucket;
   if (!bucket) return null;
 
-  // Strict filename validation to prevent path traversal
   if (!/^[a-zA-Z0-9._-]+\.json\.gz$/.test(filename) || filename.includes('..')) {
     return null;
   }

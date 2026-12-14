@@ -7,9 +7,14 @@ import type {
 } from '../shared/types';
 import { config } from './config';
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(config.dataDir)) {
-    fs.mkdirSync(config.dataDir, { recursive: true });
+function ensureDataDir(): boolean {
+  try {
+    if (!fs.existsSync(config.dataDir)) {
+      fs.mkdirSync(config.dataDir, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -18,9 +23,9 @@ function getCustomerPricesPath(): string {
 }
 
 export function loadOverlayCustomerPrices(): CustomerProductPrice[] {
-  const p = getCustomerPricesPath();
-  if (!fs.existsSync(p)) return [];
   try {
+    const p = getCustomerPricesPath();
+    if (!fs.existsSync(p)) return [];
     const raw = JSON.parse(fs.readFileSync(p, 'utf-8'));
     return Array.isArray(raw) ? (raw as CustomerProductPrice[]) : [];
   } catch {
@@ -29,11 +34,14 @@ export function loadOverlayCustomerPrices(): CustomerProductPrice[] {
 }
 
 export function saveOverlayCustomerPrices(list: CustomerProductPrice[]): void {
-  ensureDataDir();
-  const p = getCustomerPricesPath();
-  const tmp = `${p}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf-8');
-  fs.renameSync(tmp, p);
+  try {
+    if (!ensureDataDir()) return;
+    const p = getCustomerPricesPath();
+    const tmp = `${p}.${process.pid || 0}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf-8');
+    fs.renameSync(tmp, p);
+  } catch {
+  }
 }
 
 export interface OrderV3Overlay {
@@ -57,9 +65,9 @@ function getOrderOverlayPath(): string {
 }
 
 export function loadOrderOverlayMap(): Record<string, OrderV3Overlay> {
-  const p = getOrderOverlayPath();
-  if (!fs.existsSync(p)) return {};
   try {
+    const p = getOrderOverlayPath();
+    if (!fs.existsSync(p)) return {};
     const raw = JSON.parse(fs.readFileSync(p, 'utf-8'));
     return raw && typeof raw === 'object' ? (raw as Record<string, OrderV3Overlay>) : {};
   } catch {
@@ -68,22 +76,28 @@ export function loadOrderOverlayMap(): Record<string, OrderV3Overlay> {
 }
 
 export function saveOrderOverlayEntry(orderId: string, entry: OrderV3Overlay): void {
-  ensureDataDir();
-  const map = loadOrderOverlayMap();
-  map[orderId] = entry;
-  const p = getOrderOverlayPath();
-  const tmp = `${p}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf-8');
-  fs.renameSync(tmp, p);
+  try {
+    if (!ensureDataDir()) return;
+    const map = loadOrderOverlayMap();
+    map[orderId] = entry;
+    const p = getOrderOverlayPath();
+    const tmp = `${p}.${process.pid || 0}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf-8');
+    fs.renameSync(tmp, p);
+  } catch {
+  }
 }
 
 export function deleteOrderOverlayEntry(orderId: string): void {
-  const map = loadOrderOverlayMap();
-  if (!(orderId in map)) return;
-  delete map[orderId];
-  ensureDataDir();
-  const p = getOrderOverlayPath();
-  const tmp = `${p}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf-8');
-  fs.renameSync(tmp, p);
+  try {
+    const map = loadOrderOverlayMap();
+    if (!(orderId in map)) return;
+    delete map[orderId];
+    if (!ensureDataDir()) return;
+    const p = getOrderOverlayPath();
+    const tmp = `${p}.${process.pid || 0}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf-8');
+    fs.renameSync(tmp, p);
+  } catch {
+  }
 }

@@ -12,5 +12,12 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["./**/*.ts", "../shared/**/*.ts", "../server/supabaseDb.ts", "../server/config.ts"]
+  "include": [
+    "./**/*.ts",
+    "../shared/**/*.ts",
+    "../server/supabaseDb.ts",
+    "../server/config.ts",
+    "../server/passwordHash.ts",
+    "../server/v3Overlay.ts"
+  ]
 }

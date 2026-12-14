@@ -1,12 +1,3 @@
-# Cloudflare Pages configuration (Frontend dist/ + Worker API functions/api/*)
-# Deploy via GitHub integration di Cloudflare Dashboard atau CLI:
-#   npm run build
-#   npx wrangler pages deploy dist
-#
-# Catatan:
-# - File ini HANYA digunakan oleh Cloudflare Pages / Wrangler.
-# - Backend Express lokal (server/index.ts) dan npm run dev tidak berubah sama sekali.
-
 name = "putri-sayur"
 pages_build_output_dir = "dist"
 compatibility_date = "2025-10-01"

@@ -124,7 +124,6 @@ export function parseRuntimeEnv(env: WorkerEnv): RuntimeConfig {
       ),
     },
     db: {
-      // Serverless edge isolates should default to fresh DB reads unless explicitly overridden
       cacheTtlMs: parseNum(env.DB_CACHE_TTL_MS, 0, 0),
     },
     tx: {
@@ -143,16 +142,12 @@ export function parseRuntimeEnv(env: WorkerEnv): RuntimeConfig {
             username: bootUser,
             password: bootPass,
             fullName: env.BOOTSTRAP_ADMIN_NAME?.trim() || bootUser,
-            role: env.BOOTSTRAP_ADMIN_ROLE?.trim() || 'Administrator',
+            role: env.BOOTSTRAP_ADMIN_ROLE?.trim() || 'Master',
           }
         : null,
   };
 }
 
-/**
- * Synchronizes runtime Worker env into the shared server/config.ts object
- * so server/supabaseDb.ts works unmodified inside Cloudflare Pages Functions.
- */
 export function syncSharedServerConfig(runtime: RuntimeConfig): void {
   sharedServerConfig.db.cacheTtlMs = runtime.db.cacheTtlMs;
   sharedServerConfig.bootstrapAdmin = runtime.bootstrapAdmin;
@@ -316,6 +311,7 @@ export function createEmptyWorkerDatabaseState(runtime: RuntimeConfig): Database
     products: [],
     departments: [],
     customers: [],
+    customerPrices: [],
     suppliers: [],
     pics: [],
     paymentMethods: [],
