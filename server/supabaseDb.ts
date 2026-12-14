@@ -3,8 +3,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   normalizeProductName,
   type Customer,
+  type CustomerProductPrice,
   type DatabaseState,
   type Department,
+  type OrderDeliveryStatus,
+  type OrderItemFulfillmentStatus,
   type OrderLineItem,
   type PaymentMethod,
   type PaymentRecord,
@@ -22,14 +25,29 @@ import {
   type UnitItem,
   type UserAccount,
 } from '../shared/types';
-import { generateInvoiceNumber, todayISO } from '../shared/formatters';
+import { generateInvoiceNumber, generateSuratJalanNumber, todayISO } from '../shared/formatters';
 import { config } from './config';
+import {
+  hashPassword,
+  isPasswordHashed,
+  maskPasswordHash,
+  verifyPassword,
+} from './passwordHash';
+import {
+  deleteOrderOverlayEntry,
+  loadOrderOverlayMap,
+  loadOverlayCustomerPrices,
+  saveOrderOverlayEntry,
+  saveOverlayCustomerPrices,
+  type OrderV3Overlay,
+} from './v3Overlay';
 
 export type CollectionKey =
   | 'units'
   | 'products'
   | 'departments'
   | 'customers'
+  | 'customerPrices'
   | 'suppliers'
   | 'users'
   | 'pics'
@@ -107,21 +125,60 @@ function assertOk<T>(
   return res.data;
 }
 
-// ============================================================================
-// SHORT-TTL READ CACHE WITH IMMEDIATE WRITE INVALIDATION (QUERY OPTIMIZATION)
-// ============================================================================
-
 let cachedState: DatabaseState | null = null;
+let cachedProfile: StoreProfile | null = null;
+let cachedUsersList: UserAccount[] | null = null;
 let cachedStateAt = 0;
+let stateVersion = 1;
+let lastChangeReason = 'init';
+let inflightStateLoad: Promise<DatabaseState> | null = null;
 
-export function invalidateSupabaseCache(): void {
-  cachedState = null;
-  cachedStateAt = 0;
+export function getStateVersion(): number {
+  return stateVersion;
 }
 
-// ============================================================================
-// ROW MAPPERS (Postgres snake_case <-> Shared camelCase)
-// ============================================================================
+export function getStateEtag(scope: 'master' | 'admin' | 'profile'): string {
+  return `W/"v${stateVersion}-${scope}"`;
+}
+
+export function getCachedUsers(): UserAccount[] | null {
+  return cachedState?.users ?? cachedUsersList;
+}
+
+export function getCacheDiagnostics() {
+  return {
+    stateVersion,
+    hasCachedState: Boolean(cachedState),
+    hasCachedProfile: Boolean(cachedProfile),
+    cachedStateAt: cachedStateAt ? new Date(cachedStateAt).toISOString() : null,
+    lastChangeReason,
+  };
+}
+
+export function invalidateSupabaseCache(reason = 'mutation'): number {
+  cachedState = null;
+  cachedProfile = null;
+  cachedStateAt = 0;
+  inflightStateLoad = null;
+  if (/users|app_users|reset|rollback|mutation/i.test(reason)) {
+    cachedUsersList = null;
+  }
+  stateVersion += 1;
+  lastChangeReason = reason;
+  return stateVersion;
+}
+
+export async function getCachedProfileFromSupabase(sb: SupabaseClient): Promise<StoreProfile> {
+  if (cachedProfile) return structuredClone(cachedProfile);
+  if (cachedState?.profile) {
+    cachedProfile = structuredClone(cachedState.profile);
+    return structuredClone(cachedProfile);
+  }
+  const res = await sb.from('store_profile').select('*').eq('id', 'default').maybeSingle();
+  const row = assertOk(res, 'Load public store_profile');
+  cachedProfile = mapProfileFromRow(row);
+  return structuredClone(cachedProfile);
+}
 
 function mapProfileFromRow(row: Record<string, unknown> | null): StoreProfile {
   return {
@@ -140,12 +197,15 @@ function mapProfileFromRow(row: Record<string, unknown> | null): StoreProfile {
 }
 
 function mapUserFromRow(row: Record<string, unknown>): UserAccount {
+  const rawHash = String(row.password_hash || '');
   return {
     id: String(row.id),
     username: String(row.username),
-    password: String(row.password_hash),
+    password: rawHash,
+    passwordMasked: maskPasswordHash(rawHash),
     fullName: String(row.full_name),
     role: String(row.role),
+    isActive: row.is_active !== false,
   };
 }
 
@@ -223,9 +283,41 @@ function mapProductFromRow(row: Record<string, unknown>): Product {
   };
 }
 
-function mapOrderItemFromRow(row: Record<string, unknown>): OrderLineItem {
+function mapCustomerPriceFromRow(row: Record<string, unknown>): CustomerProductPrice {
   return {
     id: String(row.id),
+    customerName: String(row.customer_name),
+    productId: row.product_id ? String(row.product_id) : '',
+    productName: String(row.product_name),
+    category: String(row.category || ''),
+    unit: String(row.unit || ''),
+    sellPrice: num(row.sell_price, 0),
+    notes: row.notes ? String(row.notes) : undefined,
+  };
+}
+
+function isMissingTableOrColError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const code = err.code || '';
+  const msg = String(err.message || '');
+  return (
+    code === '42P01' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('Could not find the table') ||
+    msg.includes('does not exist')
+  );
+}
+
+function mapOrderItemFromRow(
+  row: Record<string, unknown>,
+  overlay?: OrderV3Overlay['itemsById']
+): OrderLineItem {
+  const id = String(row.id);
+  const ov = overlay?.[id];
+  return {
+    id,
     productId: row.product_id ? String(row.product_id) : '',
     productName: String(row.product_name),
     category: row.category as OrderLineItem['category'],
@@ -233,10 +325,19 @@ function mapOrderItemFromRow(row: Record<string, unknown>): OrderLineItem {
     qty: num(row.qty, 0),
     catalogPrice: num(row.catalog_price, 0),
     subtotal: num(row.subtotal, 0),
+    buyerPic: row.buyer_pic ? String(row.buyer_pic) : ov?.buyerPic,
+    fulfillmentStatus: (row.fulfillment_status
+      ? String(row.fulfillment_status)
+      : ov?.fulfillmentStatus) as OrderItemFulfillmentStatus | undefined,
+    shortfallNote: row.shortfall_note ? String(row.shortfall_note) : ov?.shortfallNote,
   };
 }
 
-function mapOrderFromRow(row: Record<string, unknown>, items: OrderLineItem[]): SalesOrder {
+function mapOrderFromRow(
+  row: Record<string, unknown>,
+  items: OrderLineItem[],
+  overlay?: OrderV3Overlay
+): SalesOrder {
   return {
     id: String(row.id),
     invoiceSeq: row.invoice_seq !== null && row.invoice_seq !== undefined ? num(row.invoice_seq) : undefined,
@@ -251,6 +352,17 @@ function mapOrderFromRow(row: Record<string, unknown>, items: OrderLineItem[]): 
     items,
     totalAmount: num(row.total_amount, 0),
     notes: row.notes ? String(row.notes) : undefined,
+    deliveryStatus: (row.delivery_status
+      ? String(row.delivery_status)
+      : overlay?.deliveryStatus) as OrderDeliveryStatus | undefined,
+    deliveryDate: row.delivery_date
+      ? String(row.delivery_date).slice(0, 10)
+      : overlay?.deliveryDate,
+    suratJalanNumber: row.surat_jalan_number
+      ? String(row.surat_jalan_number)
+      : overlay?.suratJalanNumber,
+    batchLabel: row.batch_label ? String(row.batch_label) : overlay?.batchLabel,
+    parentOrderId: row.parent_order_id ? String(row.parent_order_id) : overlay?.parentOrderId,
     createdAt: String(row.created_at || new Date().toISOString()),
   };
 }
@@ -363,133 +475,158 @@ function mapOpnameFromRow(row: Record<string, unknown>, items: StockOpnameItem[]
   };
 }
 
-// ============================================================================
-// OPTIMIZED READ FULL STATE & TARGETED COLLECTION QUERIES
-// ============================================================================
-
 export async function loadStateFromSupabase(
   sb: SupabaseClient,
   bypassCache = false
 ): Promise<DatabaseState> {
-  const now = Date.now();
-  if (
-    !bypassCache &&
-    config.db.cacheTtlMs > 0 &&
-    cachedState &&
-    now - cachedStateAt < config.db.cacheTtlMs
-  ) {
+  if (!bypassCache && cachedState) {
     return structuredClone(cachedState);
   }
 
-  const [
-    profileRes,
-    usersRes,
-    unitsRes,
-    departmentsRes,
-    picsRes,
-    paymentMethodsRes,
-    customersRes,
-    suppliersRes,
-    productsRes,
-    ordersRes,
-    orderItemsRes,
-    paymentsRes,
-    purchasesRes,
-    purchaseItemsRes,
-    supplierPaymentsRes,
-    expensesRes,
-    opnamesRes,
-    opnameItemsRes,
-  ] = await Promise.all([
-    sb.from('store_profile').select('*').eq('id', 'default').maybeSingle(),
-    sb.from('app_users').select('*').order('created_at', { ascending: true }),
-    sb.from('units').select('*').order('created_at', { ascending: true }),
-    sb.from('departments').select('*').order('created_at', { ascending: true }),
-    sb.from('pics').select('*').order('created_at', { ascending: true }),
-    sb.from('payment_methods').select('*').order('created_at', { ascending: true }),
-    sb.from('customers').select('*').order('created_at', { ascending: true }),
-    sb.from('suppliers').select('*').order('created_at', { ascending: true }),
-    sb.from('products').select('*').order('code', { ascending: true }),
-    sb.from('sales_orders').select('*').order('created_at', { ascending: true }),
-    sb.from('sales_order_items').select('*'),
-    sb.from('customer_payments').select('*').order('created_at', { ascending: true }),
-    sb.from('stock_purchases').select('*').order('created_at', { ascending: true }),
-    sb.from('stock_purchase_items').select('*'),
-    sb.from('supplier_payments').select('*').order('created_at', { ascending: true }),
-    sb.from('store_expenses').select('*').order('created_at', { ascending: true }),
-    sb.from('stock_opnames').select('*').order('created_at', { ascending: true }),
-    sb.from('stock_opname_items').select('*'),
-  ]);
-
-  const profileRow = assertOk(profileRes, 'Load store_profile');
-  const usersRows = assertOk(usersRes, 'Load app_users') || [];
-  const unitsRows = assertOk(unitsRes, 'Load units') || [];
-  const deptRows = assertOk(departmentsRes, 'Load departments') || [];
-  const picRows = assertOk(picsRes, 'Load pics') || [];
-  const pmRows = assertOk(paymentMethodsRes, 'Load payment_methods') || [];
-  const custRows = assertOk(customersRes, 'Load customers') || [];
-  const supRows = assertOk(suppliersRes, 'Load suppliers') || [];
-  const prodRows = assertOk(productsRes, 'Load products') || [];
-  const orderRows = assertOk(ordersRes, 'Load sales_orders') || [];
-  const orderItemRows = assertOk(orderItemsRes, 'Load sales_order_items') || [];
-  const paymentRows = assertOk(paymentsRes, 'Load customer_payments') || [];
-  const purchaseRows = assertOk(purchasesRes, 'Load stock_purchases') || [];
-  const purchaseItemRows = assertOk(purchaseItemsRes, 'Load stock_purchase_items') || [];
-  const supPayRows = assertOk(supplierPaymentsRes, 'Load supplier_payments') || [];
-  const expRows = assertOk(expensesRes, 'Load store_expenses') || [];
-  const opnameRows = assertOk(opnamesRes, 'Load stock_opnames') || [];
-  const opnameItemRows = assertOk(opnameItemsRes, 'Load stock_opname_items') || [];
-
-  const orderItemsByOrder = new Map<string, OrderLineItem[]>();
-  for (const r of orderItemRows) {
-    const oid = String(r.order_id);
-    const arr = orderItemsByOrder.get(oid) || [];
-    arr.push(mapOrderItemFromRow(r));
-    orderItemsByOrder.set(oid, arr);
+  if (!bypassCache && inflightStateLoad) {
+    const shared = await inflightStateLoad;
+    return structuredClone(shared);
   }
 
-  const purchaseItemsByPurchase = new Map<string, PurchaseLineItem[]>();
-  for (const r of purchaseItemRows) {
-    const pid = String(r.purchase_id);
-    const arr = purchaseItemsByPurchase.get(pid) || [];
-    arr.push(mapPurchaseItemFromRow(r));
-    purchaseItemsByPurchase.set(pid, arr);
+  const loadPromise = (async (): Promise<DatabaseState> => {
+    const [
+      profileRes,
+      usersRes,
+      unitsRes,
+      departmentsRes,
+      picsRes,
+      paymentMethodsRes,
+      customersRes,
+      customerPricesRes,
+      suppliersRes,
+      productsRes,
+      ordersRes,
+      orderItemsRes,
+      paymentsRes,
+      purchasesRes,
+      purchaseItemsRes,
+      supplierPaymentsRes,
+      expensesRes,
+      opnamesRes,
+      opnameItemsRes,
+    ] = await Promise.all([
+      sb.from('store_profile').select('*').eq('id', 'default').maybeSingle(),
+      sb.from('app_users').select('*').order('created_at', { ascending: true }),
+      sb.from('units').select('*').order('created_at', { ascending: true }),
+      sb.from('departments').select('*').order('created_at', { ascending: true }),
+      sb.from('pics').select('*').order('created_at', { ascending: true }),
+      sb.from('payment_methods').select('*').order('created_at', { ascending: true }),
+      sb.from('customers').select('*').order('created_at', { ascending: true }),
+      sb.from('customer_product_prices').select('*').order('customer_name', { ascending: true }),
+      sb.from('suppliers').select('*').order('created_at', { ascending: true }),
+      sb.from('products').select('*').order('code', { ascending: true }),
+      sb.from('sales_orders').select('*').order('created_at', { ascending: true }),
+      sb.from('sales_order_items').select('*'),
+      sb.from('customer_payments').select('*').order('created_at', { ascending: true }),
+      sb.from('stock_purchases').select('*').order('created_at', { ascending: true }),
+      sb.from('stock_purchase_items').select('*'),
+      sb.from('supplier_payments').select('*').order('created_at', { ascending: true }),
+      sb.from('store_expenses').select('*').order('created_at', { ascending: true }),
+      sb.from('stock_opnames').select('*').order('created_at', { ascending: true }),
+      sb.from('stock_opname_items').select('*'),
+    ]);
+
+    const profileRow = assertOk(profileRes, 'Load store_profile');
+    const usersRows = assertOk(usersRes, 'Load app_users') || [];
+    const unitsRows = assertOk(unitsRes, 'Load units') || [];
+    const deptRows = assertOk(departmentsRes, 'Load departments') || [];
+    const picRows = assertOk(picsRes, 'Load pics') || [];
+    const pmRows = assertOk(paymentMethodsRes, 'Load payment_methods') || [];
+    const custRows = assertOk(customersRes, 'Load customers') || [];
+    let customerPrices: CustomerProductPrice[] = [];
+    if (customerPricesRes.error) {
+      if (isMissingTableOrColError(customerPricesRes.error)) {
+        customerPrices = loadOverlayCustomerPrices();
+      } else {
+        assertOk(customerPricesRes, 'Load customer_product_prices');
+      }
+    } else {
+      customerPrices = (customerPricesRes.data || []).map(mapCustomerPriceFromRow);
+    }
+    const supRows = assertOk(suppliersRes, 'Load suppliers') || [];
+    const prodRows = assertOk(productsRes, 'Load products') || [];
+    const orderRows = assertOk(ordersRes, 'Load sales_orders') || [];
+    const orderItemRows = assertOk(orderItemsRes, 'Load sales_order_items') || [];
+    const paymentRows = assertOk(paymentsRes, 'Load customer_payments') || [];
+    const purchaseRows = assertOk(purchasesRes, 'Load stock_purchases') || [];
+    const purchaseItemRows = assertOk(purchaseItemsRes, 'Load stock_purchase_items') || [];
+    const supPayRows = assertOk(supplierPaymentsRes, 'Load supplier_payments') || [];
+    const expRows = assertOk(expensesRes, 'Load store_expenses') || [];
+    const opnameRows = assertOk(opnamesRes, 'Load stock_opnames') || [];
+    const opnameItemRows = assertOk(opnameItemsRes, 'Load stock_opname_items') || [];
+
+    const orderOverlayMap = loadOrderOverlayMap();
+    const orderItemsByOrder = new Map<string, OrderLineItem[]>();
+    for (const r of orderItemRows) {
+      const oid = String(r.order_id);
+      const arr = orderItemsByOrder.get(oid) || [];
+      arr.push(mapOrderItemFromRow(r, orderOverlayMap[oid]?.itemsById));
+      orderItemsByOrder.set(oid, arr);
+    }
+
+    const purchaseItemsByPurchase = new Map<string, PurchaseLineItem[]>();
+    for (const r of purchaseItemRows) {
+      const pid = String(r.purchase_id);
+      const arr = purchaseItemsByPurchase.get(pid) || [];
+      arr.push(mapPurchaseItemFromRow(r));
+      purchaseItemsByPurchase.set(pid, arr);
+    }
+
+    const opnameItemsByOpname = new Map<string, StockOpnameItem[]>();
+    for (const r of opnameItemRows) {
+      const oid = String(r.opname_id);
+      const arr = opnameItemsByOpname.get(oid) || [];
+      arr.push(mapOpnameItemFromRow(r));
+      opnameItemsByOpname.set(oid, arr);
+    }
+
+    const state: DatabaseState = {
+      profile: mapProfileFromRow(profileRow),
+      users: usersRows.map(mapUserFromRow),
+      units: unitsRows.map(mapUnitFromRow),
+      departments: deptRows.map(mapDepartmentFromRow),
+      pics: picRows.map(mapPicFromRow),
+      paymentMethods: pmRows.map(mapPaymentMethodFromRow),
+      customers: custRows.map(mapCustomerFromRow),
+      customerPrices,
+      suppliers: supRows.map(mapSupplierFromRow),
+      products: prodRows.map(mapProductFromRow),
+      orders: orderRows.map((r) =>
+        mapOrderFromRow(r, orderItemsByOrder.get(String(r.id)) || [], orderOverlayMap[String(r.id)])
+      ),
+      payments: paymentRows.map(mapPaymentFromRow),
+      purchases: purchaseRows.map((r) =>
+        mapPurchaseFromRow(r, purchaseItemsByPurchase.get(String(r.id)) || [])
+      ),
+      supplierPayments: supPayRows.map(mapSupplierPaymentFromRow),
+      expenses: expRows.map(mapExpenseFromRow),
+      opnames: opnameRows.map((r) => mapOpnameFromRow(r, opnameItemsByOpname.get(String(r.id)) || [])),
+    };
+
+    cachedState = structuredClone(state);
+    cachedProfile = structuredClone(state.profile);
+    cachedUsersList = structuredClone(state.users || []);
+    cachedStateAt = Date.now();
+    return state;
+  })();
+
+  if (!bypassCache) {
+    inflightStateLoad = loadPromise;
   }
-
-  const opnameItemsByOpname = new Map<string, StockOpnameItem[]>();
-  for (const r of opnameItemRows) {
-    const oid = String(r.opname_id);
-    const arr = opnameItemsByOpname.get(oid) || [];
-    arr.push(mapOpnameItemFromRow(r));
-    opnameItemsByOpname.set(oid, arr);
+  try {
+    return await loadPromise;
+  } finally {
+    if (inflightStateLoad === loadPromise) {
+      inflightStateLoad = null;
+    }
   }
-
-  const state: DatabaseState = {
-    profile: mapProfileFromRow(profileRow),
-    users: usersRows.map(mapUserFromRow),
-    units: unitsRows.map(mapUnitFromRow),
-    departments: deptRows.map(mapDepartmentFromRow),
-    pics: picRows.map(mapPicFromRow),
-    paymentMethods: pmRows.map(mapPaymentMethodFromRow),
-    customers: custRows.map(mapCustomerFromRow),
-    suppliers: supRows.map(mapSupplierFromRow),
-    products: prodRows.map(mapProductFromRow),
-    orders: orderRows.map((r) => mapOrderFromRow(r, orderItemsByOrder.get(String(r.id)) || [])),
-    payments: paymentRows.map(mapPaymentFromRow),
-    purchases: purchaseRows.map((r) =>
-      mapPurchaseFromRow(r, purchaseItemsByPurchase.get(String(r.id)) || [])
-    ),
-    supplierPayments: supPayRows.map(mapSupplierPaymentFromRow),
-    expenses: expRows.map(mapExpenseFromRow),
-    opnames: opnameRows.map((r) => mapOpnameFromRow(r, opnameItemsByOpname.get(String(r.id)) || [])),
-  };
-
-  cachedState = structuredClone(state);
-  cachedStateAt = Date.now();
-  return state;
 }
 
-// Targeted single-collection query (1-2 DB queries instead of loading all 18 tables!)
 export async function listCollectionFromSupabase(sb: SupabaseClient, key: CollectionKey): Promise<unknown[]> {
   switch (key) {
     case 'units': {
@@ -511,6 +648,14 @@ export async function listCollectionFromSupabase(sb: SupabaseClient, key: Collec
     case 'customers': {
       const rows = assertOk(await sb.from('customers').select('*').order('created_at', { ascending: true }), 'List customers');
       return (rows || []).map(mapCustomerFromRow);
+    }
+    case 'customerPrices': {
+      const res = await sb.from('customer_product_prices').select('*').order('customer_name', { ascending: true });
+      if (res.error) {
+        if (isMissingTableOrColError(res.error)) return loadOverlayCustomerPrices();
+        assertOk(res, 'List customer_product_prices');
+      }
+      return (res.data || []).map(mapCustomerPriceFromRow);
     }
     case 'suppliers': {
       const rows = assertOk(await sb.from('suppliers').select('*').order('created_at', { ascending: true }), 'List suppliers');
@@ -542,15 +687,18 @@ export async function listCollectionFromSupabase(sb: SupabaseClient, key: Collec
         sb.from('sales_order_items').select('*'),
       ]);
       const orders = assertOk(ordersRes, 'List orders') || [];
+      const orderOverlayMap = loadOrderOverlayMap();
       const items = assertOk(itemsRes, 'List order items') || [];
       const byOrder = new Map<string, OrderLineItem[]>();
       for (const it of items) {
         const oid = String(it.order_id);
         const arr = byOrder.get(oid) || [];
-        arr.push(mapOrderItemFromRow(it));
+        arr.push(mapOrderItemFromRow(it, orderOverlayMap[oid]?.itemsById));
         byOrder.set(oid, arr);
       }
-      return orders.map((r) => mapOrderFromRow(r, byOrder.get(String(r.id)) || []));
+      return orders.map((r) =>
+        mapOrderFromRow(r, byOrder.get(String(r.id)) || [], orderOverlayMap[String(r.id)])
+      );
     }
     case 'purchases': {
       const [purRes, itemsRes] = await Promise.all([
@@ -587,15 +735,12 @@ export async function listCollectionFromSupabase(sb: SupabaseClient, key: Collec
   }
 }
 
-// ============================================================================
-// SNAPSHOT FETCH (PRE-UPDATE / PRE-DELETE FOR EXACT ROLLBACK)
-// ============================================================================
-
 const COLLECTION_TABLE: Record<CollectionKey, string> = {
   units: 'units',
   products: 'products',
   departments: 'departments',
   customers: 'customers',
+  customerPrices: 'customer_product_prices',
   suppliers: 'suppliers',
   users: 'app_users',
   pics: 'pics',
@@ -615,6 +760,7 @@ function mapSimpleRow(key: CollectionKey, row: Record<string, unknown>): Record<
     case 'pics': return mapPicFromRow(row) as unknown as Record<string, unknown>;
     case 'paymentMethods': return mapPaymentMethodFromRow(row) as unknown as Record<string, unknown>;
     case 'customers': return mapCustomerFromRow(row) as unknown as Record<string, unknown>;
+    case 'customerPrices': return mapCustomerPriceFromRow(row) as unknown as Record<string, unknown>;
     case 'suppliers': return mapSupplierFromRow(row) as unknown as Record<string, unknown>;
     case 'users': return mapUserFromRow(row) as unknown as Record<string, unknown>;
     case 'products': return mapProductFromRow(row) as unknown as Record<string, unknown>;
@@ -630,6 +776,17 @@ export async function getRecordSnapshotFromSupabase(
   key: CollectionKey,
   id: string
 ): Promise<DeleteSnapshot | null> {
+  if (key === 'customerPrices') {
+    const res = await sb.from('customer_product_prices').select('*').eq('id', id).maybeSingle();
+    if (res.error && isMissingTableOrColError(res.error)) {
+      const found = loadOverlayCustomerPrices().find((p) => p.id === id);
+      return found ? { record: found as unknown as Record<string, unknown> } : null;
+    }
+    const row = assertOk(res, 'Snapshot customer_product_prices');
+    if (!row) return null;
+    return { record: mapCustomerPriceFromRow(row) as unknown as Record<string, unknown> };
+  }
+
   if (key === 'orders') {
     const [orderRes, itemsRes, paysRes] = await Promise.all([
       sb.from('sales_orders').select('*').eq('id', id).maybeSingle(),
@@ -638,10 +795,13 @@ export async function getRecordSnapshotFromSupabase(
     ]);
     const row = assertOk(orderRes, 'Snapshot sales_order');
     if (!row) return null;
-    const items = (assertOk(itemsRes, 'Snapshot sales_order_items') || []).map(mapOrderItemFromRow);
+    const ov = loadOrderOverlayMap()[id];
+    const items = (assertOk(itemsRes, 'Snapshot sales_order_items') || []).map((r) =>
+      mapOrderItemFromRow(r, ov?.itemsById)
+    );
     const cascadedPayments = (assertOk(paysRes, 'Snapshot customer_payments') || []).map(mapPaymentFromRow);
     return {
-      record: mapOrderFromRow(row, items) as unknown as Record<string, unknown>,
+      record: mapOrderFromRow(row, items, ov) as unknown as Record<string, unknown>,
       cascadedPayments,
     };
   }
@@ -682,10 +842,6 @@ export async function getRecordSnapshotFromSupabase(
   if (!row) return null;
   return { record: mapSimpleRow(key, row) };
 }
-
-// ============================================================================
-// PROFILE UPDATE & AUTH LOGIN
-// ============================================================================
 
 export async function getProfileFromSupabase(sb: SupabaseClient): Promise<StoreProfile> {
   const existing = assertOk(
@@ -734,18 +890,31 @@ export async function authenticateUserInSupabase(
   const target = username.trim();
   if (!target) return null;
 
-  // Targeted case-insensitive query instead of loading all users
   const rows = assertOk(
-    await sb.from('app_users').select('*').eq('is_active', true).ilike('username', target),
+    await sb.from('app_users').select('*').ilike('username', target),
     'Auth lookup'
   );
-  const matched = (rows || []).find(
-    (u) =>
-      String(u.username || '').trim().toLowerCase() === target.toLowerCase() &&
-      String(u.password_hash) === password
+  const candidate = (rows || []).find(
+    (u) => String(u.username || '').trim().toLowerCase() === target.toLowerCase()
   );
 
-  // Optional bootstrap admin if configured in .env AND app_users table is empty
+  if (candidate && candidate.is_active === false) {
+    throw new HttpApiError(403, 'Akun Anda telah dinonaktifkan oleh Master.');
+  }
+
+  const matched =
+    candidate && verifyPassword(password, String(candidate.password_hash || ''))
+      ? candidate
+      : null;
+
+  if (matched && !isPasswordHashed(String(matched.password_hash || ''))) {
+    await sb
+      .from('app_users')
+      .update({ password_hash: hashPassword(password) })
+      .eq('id', matched.id);
+    invalidateSupabaseCache('users:upgrade-hash');
+  }
+
   if (!matched && config.bootstrapAdmin) {
     const countRes = await sb.from('app_users').select('id', { count: 'exact', head: true });
     if (!countRes.error && (countRes.count ?? 0) === 0) {
@@ -759,7 +928,7 @@ export async function authenticateUserInSupabase(
             .insert({
               id: crypto.randomUUID(),
               username: config.bootstrapAdmin.username,
-              password_hash: config.bootstrapAdmin.password,
+              password_hash: hashPassword(config.bootstrapAdmin.password),
               full_name: config.bootstrapAdmin.fullName,
               role: config.bootstrapAdmin.role,
               is_active: true,
@@ -768,7 +937,7 @@ export async function authenticateUserInSupabase(
             .single(),
           'Bootstrap admin user'
         );
-        invalidateSupabaseCache();
+        invalidateSupabaseCache('users:bootstrap');
         return {
           id: String(created.id),
           username: String(created.username),
@@ -788,17 +957,12 @@ export async function authenticateUserInSupabase(
   };
 }
 
-// ============================================================================
-// OPTIMIZED DUPLICATE CHECK & ATOMIC RPC HELPERS
-// ============================================================================
-
 async function checkDuplicateProductName(
   sb: SupabaseClient,
   name: string,
   excludeId?: string
 ): Promise<void> {
   const norm = normalizeProductName(name);
-  // Narrow query using case-insensitive wildcard on collapsed name tokens
   const searchPattern = `%${norm.replace(/\s+/g, '%')}%`;
   const rows =
     assertOk(
@@ -833,10 +997,6 @@ function isRpcMissingError(err: { code?: string; message?: string } | null): boo
     String(err.message || '').includes('Could not find the function')
   );
 }
-
-// ============================================================================
-// COLLECTION CRUD (ATOMIC RPC WITH TRANSACTIONAL FALLBACK)
-// ============================================================================
 
 export async function createCollectionItemInSupabase(
   sb: SupabaseClient,
@@ -948,6 +1108,73 @@ export async function createCollectionItemInSupabase(
       break;
     }
 
+    case 'customerPrices': {
+      const customerName = String(payload.customerName || '').trim();
+      const productName = String(payload.productName || '').trim();
+      const category = String(payload.category || '').trim();
+      const unit = String(payload.unit || '').trim();
+      const sellPrice = num(payload.sellPrice, 0);
+      const productId = isUuid(payload.productId) ? payload.productId.toLowerCase() : null;
+      const notes = nullableText(payload.notes);
+
+      const [custMatch, prodMatch] = await Promise.all([
+        sb.from('customers').select('id').eq('name', customerName).maybeSingle(),
+        productId
+          ? Promise.resolve({ data: { id: productId } })
+          : sb.from('products').select('id').ilike('name', productName).maybeSingle(),
+      ]);
+
+      const insRes = await sb
+        .from('customer_product_prices')
+        .upsert(
+          {
+            id,
+            customer_id: custMatch.data?.id || null,
+            customer_name: customerName,
+            product_id: prodMatch.data?.id || null,
+            product_name: productName,
+            category,
+            unit,
+            sell_price: sellPrice,
+            notes,
+            created_at: createdAt,
+          },
+          { onConflict: 'customer_name,product_name' }
+        )
+        .select('*')
+        .single();
+
+      if (insRes.error && isMissingTableOrColError(insRes.error)) {
+        const list = loadOverlayCustomerPrices();
+        const item: CustomerProductPrice = {
+          id,
+          customerName,
+          productId: String(prodMatch.data?.id || payload.productId || ''),
+          productName,
+          category,
+          unit,
+          sellPrice,
+          notes: notes || undefined,
+        };
+        const existingIdx = list.findIndex(
+          (x) =>
+            x.customerName.toUpperCase() === customerName.toUpperCase() &&
+            normalizeProductName(x.productName) === normalizeProductName(productName)
+        );
+        if (existingIdx >= 0) {
+          item.id = list[existingIdx].id;
+          list[existingIdx] = item;
+        } else {
+          list.push(item);
+        }
+        saveOverlayCustomerPrices(list);
+        result = item;
+      } else {
+        result = mapCustomerPriceFromRow(assertOk(insRes, 'Create customer_product_price'));
+      }
+      break;
+    }
+
     case 'suppliers': {
       const row = assertOk(
         await sb
@@ -970,15 +1197,20 @@ export async function createCollectionItemInSupabase(
     }
 
     case 'users': {
+      const rawPw = String(payload.password || '').trim();
+      if (!rawPw) {
+        throw new HttpApiError(400, 'Password wajib diisi saat mendaftarkan akun baru.');
+      }
       const row = assertOk(
         await sb
           .from('app_users')
           .insert({
             id,
             username: String(payload.username || '').trim(),
-            password_hash: String(payload.password || ''),
+            password_hash: hashPassword(rawPw),
             full_name: String(payload.fullName || ''),
-            role: String(payload.role || 'Staff Gudang'),
+            role: String(payload.role || 'Admin'),
+            is_active: payload.isActive !== false,
             created_at: createdAt,
           })
           .select('*')
@@ -1000,8 +1232,8 @@ export async function createCollectionItemInSupabase(
             id,
             code: String(payload.code || '').trim(),
             name: String(payload.name || '').trim(),
-            category: String(payload.category || 'Sayur'),
-            unit: String(payload.unit || 'Kg'),
+            category: String(payload.category || ''),
+            unit: String(payload.unit || ''),
             catalog_price: num(payload.catalogPrice, 0),
             reference_buy_price: num(payload.referenceBuyPrice, 0),
             min_stock: num(payload.minStock, 0),
@@ -1018,7 +1250,6 @@ export async function createCollectionItemInSupabase(
     }
 
     case 'orders': {
-      // O(1) max invoice_seq query instead of full table scan
       const maxRow = assertOk(
         await sb
           .from('sales_orders')
@@ -1037,6 +1268,16 @@ export async function createCollectionItemInSupabase(
           : generateInvoiceNumber(customerName, nextSeq, orderDate);
 
       const rawItems = Array.isArray(payload.items) ? (payload.items as OrderLineItem[]) : [];
+      const deliveryStatus = (payload.deliveryStatus || 'DRAFT') as OrderDeliveryStatus;
+      const deliveryDate = nullableDate(payload.deliveryDate);
+      const suratJalanNumber =
+        nullableText(payload.suratJalanNumber) ||
+        (deliveryStatus === 'SHIPPED'
+          ? generateSuratJalanNumber(customerName, nextSeq, deliveryDate || orderDate)
+          : null);
+      const batchLabel = nullableText(payload.batchLabel);
+      const parentOrderId = isUuid(payload.parentOrderId) ? payload.parentOrderId.toLowerCase() : null;
+
       const orderDto = {
         id,
         invoice_seq: nextSeq,
@@ -1050,20 +1291,45 @@ export async function createCollectionItemInSupabase(
         pic: String(payload.pic || ''),
         total_amount: num(payload.totalAmount, 0),
         notes: nullableText(payload.notes),
+        delivery_status: deliveryStatus,
+        delivery_date: deliveryDate,
+        surat_jalan_number: suratJalanNumber,
+        batch_label: batchLabel,
+        parent_order_id: parentOrderId,
         created_at: createdAt,
       };
       const itemsDto = rawItems.map((it) => ({
         id: isUuid(it.id) ? it.id.toLowerCase() : crypto.randomUUID(),
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         qty: num(it.qty, 0),
         catalog_price: num(it.catalogPrice, 0),
         subtotal: num(it.subtotal, 0),
+        buyer_pic: nullableText(it.buyerPic),
+        fulfillment_status: it.fulfillmentStatus || 'PENDING',
+        shortfall_note: nullableText(it.shortfallNote),
       }));
 
-      // Try single-roundtrip PostgreSQL ACID transaction RPC first
+      const overlayEntry: OrderV3Overlay = {
+        deliveryStatus,
+        deliveryDate: deliveryDate || undefined,
+        suratJalanNumber: suratJalanNumber || undefined,
+        batchLabel: batchLabel || undefined,
+        parentOrderId: parentOrderId || undefined,
+        itemsById: Object.fromEntries(
+          itemsDto.map((it) => [
+            it.id,
+            {
+              buyerPic: it.buyer_pic || undefined,
+              fulfillmentStatus: it.fulfillment_status as OrderItemFulfillmentStatus,
+              shortfallNote: it.shortfall_note || undefined,
+            },
+          ])
+        ),
+      };
+
       const rpcRes = await sb.rpc('tx_upsert_sales_order', {
         p_order: orderDto,
         p_items: itemsDto,
@@ -1072,18 +1338,35 @@ export async function createCollectionItemInSupabase(
 
       if (!rpcRes.error && rpcRes.data) {
         const d = rpcRes.data as { order: Record<string, unknown>; items: Record<string, unknown>[] };
-        result = mapOrderFromRow(d.order, (d.items || []).map(mapOrderItemFromRow));
+        const hasNativeV3 = d.order && 'delivery_status' in d.order;
+        if (!hasNativeV3) saveOrderOverlayEntry(id, overlayEntry);
+        result = mapOrderFromRow(
+          d.order,
+          (d.items || []).map((r) => mapOrderItemFromRow(r, hasNativeV3 ? undefined : overlayEntry.itemsById)),
+          hasNativeV3 ? undefined : overlayEntry
+        );
       } else if (!isRpcMissingError(rpcRes.error)) {
         assertOk(rpcRes, 'Create sales_order (RPC)');
       } else {
-        // Transactional fallback with automatic compensating rollback if items insert fails
         const custMatch = await sb.from('customers').select('id').eq('name', customerName).maybeSingle();
+        const baseOrderInsert = {
+          id: orderDto.id,
+          invoice_seq: orderDto.invoice_seq,
+          invoice_number: orderDto.invoice_number,
+          no_po: orderDto.no_po,
+          no_pr: orderDto.no_pr,
+          order_date: orderDto.order_date,
+          customer_id: custMatch.data?.id || null,
+          customer_name: orderDto.customer_name,
+          customer_address: orderDto.customer_address,
+          department: orderDto.department,
+          pic: orderDto.pic,
+          total_amount: orderDto.total_amount,
+          notes: orderDto.notes,
+          created_at: orderDto.created_at,
+        };
         const orderRow = assertOk(
-          await sb
-            .from('sales_orders')
-            .insert({ ...orderDto, customer_id: custMatch.data?.id || null })
-            .select('*')
-            .single(),
+          await sb.from('sales_orders').insert(baseOrderInsert).select('*').single(),
           'Create sales_order'
         );
         try {
@@ -1092,15 +1375,27 @@ export async function createCollectionItemInSupabase(
             const savedItems = assertOk(
               await sb
                 .from('sales_order_items')
-                .insert(itemsDto.map((it) => ({ ...it, order_id: id })))
+                .insert(
+                  itemsDto.map((it) => ({
+                    id: it.id,
+                    order_id: id,
+                    product_id: it.product_id,
+                    product_name: it.product_name,
+                    category: it.category,
+                    unit: it.unit,
+                    qty: it.qty,
+                    catalog_price: it.catalog_price,
+                    subtotal: it.subtotal,
+                  }))
+                )
                 .select('*'),
               'Create sales_order_items'
             );
-            insertedItems = (savedItems || []).map(mapOrderItemFromRow);
+            insertedItems = (savedItems || []).map((r) => mapOrderItemFromRow(r, overlayEntry.itemsById));
           }
-          result = mapOrderFromRow(orderRow, insertedItems);
+          saveOrderOverlayEntry(id, overlayEntry);
+          result = mapOrderFromRow(orderRow, insertedItems, overlayEntry);
         } catch (itemErr) {
-          // Compensating rollback: remove orphan parent order
           await sb.from('sales_orders').delete().eq('id', id);
           throw itemErr;
         }
@@ -1156,8 +1451,8 @@ export async function createCollectionItemInSupabase(
         id: isUuid(it.id) ? it.id.toLowerCase() : crypto.randomUUID(),
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         qty: num(it.qty, 0),
         buy_price: num(it.buyPrice, 0),
         subtotal: num(it.subtotal, 0),
@@ -1270,8 +1565,8 @@ export async function createCollectionItemInSupabase(
       const itemsDto = rawItems.map((it) => ({
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         system_qty: num(it.systemQty, 0),
         physical_qty: num(it.physicalQty, 0),
         diff_qty: num(it.diffQty, 0),
@@ -1440,6 +1735,47 @@ export async function updateCollectionItemInSupabase(
       break;
     }
 
+    case 'customerPrices': {
+      const prev = preSnap.record as unknown as CustomerProductPrice;
+      const next: CustomerProductPrice = {
+        id,
+        customerName:
+          payload.customerName !== undefined ? String(payload.customerName).trim() : prev.customerName,
+        productId: payload.productId !== undefined ? String(payload.productId) : prev.productId,
+        productName:
+          payload.productName !== undefined ? String(payload.productName).trim() : prev.productName,
+        category: payload.category !== undefined ? String(payload.category).trim() : prev.category,
+        unit: payload.unit !== undefined ? String(payload.unit).trim() : prev.unit,
+        sellPrice: payload.sellPrice !== undefined ? num(payload.sellPrice, 0) : prev.sellPrice,
+        notes: payload.notes !== undefined ? (nullableText(payload.notes) || undefined) : prev.notes,
+      };
+      const upRes = await sb
+        .from('customer_product_prices')
+        .update({
+          customer_name: next.customerName,
+          product_id: isUuid(next.productId) ? next.productId : null,
+          product_name: next.productName,
+          category: next.category,
+          unit: next.unit,
+          sell_price: next.sellPrice,
+          notes: nullableText(next.notes),
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (upRes.error && isMissingTableOrColError(upRes.error)) {
+        const list = loadOverlayCustomerPrices();
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx >= 0) list[idx] = next;
+        else list.push(next);
+        saveOverlayCustomerPrices(list);
+        updated = next;
+      } else {
+        updated = mapCustomerPriceFromRow(assertOk(upRes, 'Update customer_product_price'));
+      }
+      break;
+    }
+
     case 'suppliers': {
       const prev = preSnap.record as unknown as Supplier;
       const row = assertOk(
@@ -1466,14 +1802,20 @@ export async function updateCollectionItemInSupabase(
 
     case 'users': {
       const prev = preSnap.record as unknown as UserAccount;
+      const incomingPw =
+        typeof payload.password === 'string' && payload.password.trim().length > 0
+          ? hashPassword(payload.password.trim())
+          : prev.password;
       const row = assertOk(
         await sb
           .from('app_users')
           .update({
             username: payload.username !== undefined ? String(payload.username).trim() : prev.username,
-            password_hash: payload.password !== undefined ? String(payload.password) : prev.password,
+            password_hash: incomingPw,
             full_name: payload.fullName !== undefined ? String(payload.fullName) : prev.fullName,
             role: payload.role !== undefined ? String(payload.role) : prev.role,
+            is_active:
+              payload.isActive !== undefined ? Boolean(payload.isActive) : prev.isActive !== false,
           })
           .eq('id', id)
           .select('*')
@@ -1528,6 +1870,29 @@ export async function updateCollectionItemInSupabase(
 
       const replaceItems = Array.isArray(payload.items);
       const rawItems = replaceItems ? (payload.items as OrderLineItem[]) : prev.items;
+      const deliveryStatus = (
+        payload.deliveryStatus !== undefined ? payload.deliveryStatus : prev.deliveryStatus || 'DRAFT'
+      ) as OrderDeliveryStatus;
+      const deliveryDate =
+        payload.deliveryDate !== undefined ? nullableDate(payload.deliveryDate) : nullableDate(prev.deliveryDate);
+      const suratJalanNumber =
+        payload.suratJalanNumber !== undefined
+          ? nullableText(payload.suratJalanNumber)
+          : nullableText(prev.suratJalanNumber) ||
+            (deliveryStatus === 'SHIPPED'
+              ? generateSuratJalanNumber(customerName, seq, deliveryDate || orderDate)
+              : null);
+      const batchLabel =
+        payload.batchLabel !== undefined ? nullableText(payload.batchLabel) : nullableText(prev.batchLabel);
+      const parentOrderId =
+        payload.parentOrderId !== undefined
+          ? isUuid(payload.parentOrderId)
+            ? payload.parentOrderId.toLowerCase()
+            : null
+          : isUuid(prev.parentOrderId)
+            ? prev.parentOrderId.toLowerCase()
+            : null;
+
       const orderDto = {
         id,
         invoice_seq: seq,
@@ -1544,18 +1909,44 @@ export async function updateCollectionItemInSupabase(
         pic: payload.pic !== undefined ? String(payload.pic) : prev.pic,
         total_amount: payload.totalAmount !== undefined ? num(payload.totalAmount, 0) : prev.totalAmount,
         notes: payload.notes !== undefined ? nullableText(payload.notes) : nullableText(prev.notes),
+        delivery_status: deliveryStatus,
+        delivery_date: deliveryDate,
+        surat_jalan_number: suratJalanNumber,
+        batch_label: batchLabel,
+        parent_order_id: parentOrderId,
         created_at: prev.createdAt,
       };
       const itemsDto = rawItems.map((it) => ({
         id: isUuid(it.id) ? it.id.toLowerCase() : crypto.randomUUID(),
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         qty: num(it.qty, 0),
         catalog_price: num(it.catalogPrice, 0),
         subtotal: num(it.subtotal, 0),
+        buyer_pic: nullableText(it.buyerPic),
+        fulfillment_status: it.fulfillmentStatus || 'PENDING',
+        shortfall_note: nullableText(it.shortfallNote),
       }));
+
+      const overlayEntry: OrderV3Overlay = {
+        deliveryStatus,
+        deliveryDate: deliveryDate || undefined,
+        suratJalanNumber: suratJalanNumber || undefined,
+        batchLabel: batchLabel || undefined,
+        parentOrderId: parentOrderId || undefined,
+        itemsById: Object.fromEntries(
+          itemsDto.map((it) => [
+            it.id,
+            {
+              buyerPic: it.buyer_pic || undefined,
+              fulfillmentStatus: it.fulfillment_status as OrderItemFulfillmentStatus,
+              shortfallNote: it.shortfall_note || undefined,
+            },
+          ])
+        ),
+      };
 
       const rpcRes = await sb.rpc('tx_upsert_sales_order', {
         p_order: orderDto,
@@ -1565,7 +1956,13 @@ export async function updateCollectionItemInSupabase(
 
       if (!rpcRes.error && rpcRes.data) {
         const d = rpcRes.data as { order: Record<string, unknown>; items: Record<string, unknown>[] };
-        updated = mapOrderFromRow(d.order, (d.items || []).map(mapOrderItemFromRow));
+        const hasNativeV3 = d.order && 'delivery_status' in d.order;
+        if (!hasNativeV3) saveOrderOverlayEntry(id, overlayEntry);
+        updated = mapOrderFromRow(
+          d.order,
+          (d.items || []).map((r) => mapOrderItemFromRow(r, hasNativeV3 ? undefined : overlayEntry.itemsById)),
+          hasNativeV3 ? undefined : overlayEntry
+        );
       } else if (!isRpcMissingError(rpcRes.error)) {
         assertOk(rpcRes, 'Update sales_order (RPC)');
       } else {
@@ -1573,7 +1970,20 @@ export async function updateCollectionItemInSupabase(
         const updatedOrder = assertOk(
           await sb
             .from('sales_orders')
-            .update({ ...orderDto, customer_id: custMatch.data?.id || null })
+            .update({
+              invoice_seq: orderDto.invoice_seq,
+              invoice_number: orderDto.invoice_number,
+              no_po: orderDto.no_po,
+              no_pr: orderDto.no_pr,
+              order_date: orderDto.order_date,
+              customer_id: custMatch.data?.id || null,
+              customer_name: orderDto.customer_name,
+              customer_address: orderDto.customer_address,
+              department: orderDto.department,
+              pic: orderDto.pic,
+              total_amount: orderDto.total_amount,
+              notes: orderDto.notes,
+            })
             .eq('id', id)
             .select('*')
             .single(),
@@ -1586,20 +1996,33 @@ export async function updateCollectionItemInSupabase(
             const saved = assertOk(
               await sb
                 .from('sales_order_items')
-                .insert(itemsDto.map((it) => ({ ...it, order_id: id })))
+                .insert(
+                  itemsDto.map((it) => ({
+                    id: it.id,
+                    order_id: id,
+                    product_id: it.product_id,
+                    product_name: it.product_name,
+                    category: it.category,
+                    unit: it.unit,
+                    qty: it.qty,
+                    catalog_price: it.catalog_price,
+                    subtotal: it.subtotal,
+                  }))
+                )
                 .select('*'),
               'Insert updated sales_order_items'
             );
-            items = (saved || []).map(mapOrderItemFromRow);
+            items = (saved || []).map((r) => mapOrderItemFromRow(r, overlayEntry.itemsById));
           } else {
             items = [];
           }
         }
+        saveOrderOverlayEntry(id, overlayEntry);
         await sb
           .from('customer_payments')
           .update({ no_pr: noPr, no_po: noPo, customer_name: customerName })
           .eq('order_id', id);
-        updated = mapOrderFromRow(updatedOrder, items);
+        updated = mapOrderFromRow(updatedOrder, items, overlayEntry);
       }
       break;
     }
@@ -1665,8 +2088,8 @@ export async function updateCollectionItemInSupabase(
         id: isUuid(it.id) ? it.id.toLowerCase() : crypto.randomUUID(),
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         qty: num(it.qty, 0),
         buy_price: num(it.buyPrice, 0),
         subtotal: num(it.subtotal, 0),
@@ -1795,8 +2218,8 @@ export async function updateCollectionItemInSupabase(
       const itemsDto = rawItems.map((it) => ({
         product_id: isUuid(it.productId) ? it.productId.toLowerCase() : null,
         product_name: String(it.productName),
-        category: String(it.category || 'Sayur'),
-        unit: String(it.unit || 'Kg'),
+        category: String(it.category || ''),
+        unit: String(it.unit || ''),
         system_qty: num(it.systemQty, 0),
         physical_qty: num(it.physicalQty, 0),
         diff_qty: num(it.diffQty, 0),
@@ -1853,7 +2276,20 @@ export async function deleteCollectionItemInSupabase(
   key: CollectionKey,
   id: string
 ): Promise<{ deleted: true; snapshot: DeleteSnapshot }> {
-  // Try atomic RPC delete + cascade snapshot first
+  if (key === 'customerPrices') {
+    const pre = await getRecordSnapshotFromSupabase(sb, key, id);
+    if (!pre) throw new HttpApiError(404, 'Item not found in customerPrices');
+    const delRes = await sb.from('customer_product_prices').delete().eq('id', id);
+    if (delRes.error && isMissingTableOrColError(delRes.error)) {
+      const list = loadOverlayCustomerPrices().filter((x) => x.id !== id);
+      saveOverlayCustomerPrices(list);
+    } else {
+      assertOk(delRes, 'Delete customer_product_prices');
+    }
+    invalidateSupabaseCache();
+    return { deleted: true, snapshot: pre };
+  }
+
   if (isUuid(id)) {
     const rpcRes = await sb.rpc('tx_delete_with_snapshot', {
       p_collection: key,
@@ -1869,10 +2305,13 @@ export async function deleteCollectionItemInSupabase(
       };
       let mappedRecord: Record<string, unknown>;
       if (key === 'orders') {
+        const ov = loadOrderOverlayMap()[id];
         mappedRecord = mapOrderFromRow(
           raw.record,
-          (raw.items || []).map(mapOrderItemFromRow)
+          (raw.items || []).map((r) => mapOrderItemFromRow(r, ov?.itemsById)),
+          ov
         ) as unknown as Record<string, unknown>;
+        deleteOrderOverlayEntry(id);
       } else if (key === 'purchases') {
         mappedRecord = mapPurchaseFromRow(
           raw.record,
@@ -1901,19 +2340,15 @@ export async function deleteCollectionItemInSupabase(
     }
   }
 
-  // Fallback: capture complete pre-delete snapshot (including cascaded payments), then delete
   const snapshot = await getRecordSnapshotFromSupabase(sb, key, id);
   if (!snapshot) throw new HttpApiError(404, `Item not found in ${key}`);
 
   const table = COLLECTION_TABLE[key];
   assertOk(await sb.from(table).delete().eq('id', id), `Delete ${table}`);
+  if (key === 'orders') deleteOrderOverlayEntry(id);
   invalidateSupabaseCache();
   return { deleted: true, snapshot };
 }
-
-// ============================================================================
-// RESTORE SNAPSHOT IN SUPABASE (ROLLBACK ACCIDENTAL DELETE / UPDATE)
-// ============================================================================
 
 export async function restoreSnapshotInSupabase(
   sb: SupabaseClient,
@@ -1922,7 +2357,6 @@ export async function restoreSnapshotInSupabase(
 ): Promise<unknown> {
   const restored = await createCollectionItemInSupabase(sb, key, snapshot.record);
 
-  // Restore any cascaded payments or supplier payments
   if (key === 'orders' && snapshot.cascadedPayments && snapshot.cascadedPayments.length > 0) {
     for (const pay of snapshot.cascadedPayments) {
       await createCollectionItemInSupabase(sb, 'payments', pay as unknown as Record<string, unknown>);
@@ -1941,10 +2375,6 @@ export async function restoreSnapshotInSupabase(
   invalidateSupabaseCache();
   return restored;
 }
-
-// ============================================================================
-// FULL SYNC / RESTORE DatabaseState -> SUPABASE (IDEMPOTENT)
-// ============================================================================
 
 export async function syncDatabaseStateToSupabase(
   sb: SupabaseClient,
@@ -1988,10 +2418,10 @@ export async function syncDatabaseStateToSupabase(
         users.map((u) => ({
           id: toStableUuid('app_users', u.id),
           username: u.username,
-          password_hash: u.password,
+          password_hash: hashPassword(u.password),
           full_name: u.fullName,
           role: u.role,
-          is_active: true,
+          is_active: u.isActive !== false,
         })),
         { onConflict: 'username' }
       ),

@@ -106,7 +106,6 @@ export function PaymentsPage({
     return `KWT-${ym}-${String(db.payments.length + 1).padStart(3, '0')}`;
   };
 
-  // Nominal bayar DEFAULT = 0 (tidak otomatis mengambil sisa tagihan!)
   const openNewPayment = (targetOrderId?: string) => {
     setEditingPayment(null);
     const chosen =
@@ -118,7 +117,7 @@ export function PaymentsPage({
     setReceiptNumber(nextReceiptNumber());
     setPaymentDate(todayISO());
     setAmount(0);
-    setPaymentMethod(nonCreditMethods[0]?.name || 'Tunai (Cash)');
+    setPaymentMethod(nonCreditMethods[0]?.name || '');
     setPic(db.pics[0]?.name || '');
     setReferenceNo('');
     setNotes('');
@@ -150,7 +149,6 @@ export function PaymentsPage({
     [orderSummaries, orderId]
   );
 
-  // Maksimal nominal yang boleh dibayar (tidak boleh melebihi sisa tagihan!)
   const maxAllowedAmount = useMemo(() => {
     if (!selectedOrderSummary) return 0;
     const baseRemaining = selectedOrderSummary.remainingAmount;
@@ -166,7 +164,7 @@ export function PaymentsPage({
   const handleSelectOrder = (newId: string) => {
     setOrderId(newId);
     if (!editingPayment) {
-      setAmount(0); // Reset ke 0 saat ganti No. PR
+      setAmount(0);
     }
   };
 
@@ -263,7 +261,7 @@ export function PaymentsPage({
         actions={
           <button
             onClick={() => openNewPayment()}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] transition cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             Input Pembayaran
@@ -271,30 +269,28 @@ export function PaymentsPage({
         }
       />
 
-      {/* Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="bg-white rounded-xl border border-[#E2DCD2] p-4">
-          <p className="text-[11px] font-semibold text-[#6C665E] uppercase">Total Tagihan Semua PR</p>
-          <p className="text-xl font-mono font-bold text-[#181715] tabular-nums mt-1">
+        <div className="bg-white rounded-xl border border-[#E2E8F0] p-4">
+          <p className="text-[11px] font-semibold text-[#64748B] uppercase">Total Tagihan Semua PR</p>
+          <p className="text-xl font-mono font-bold text-[#0F172A] tabular-nums mt-1">
             {formatRupiah(totalTagihan)}
           </p>
         </div>
-        <div className="bg-[#E8F0EA] rounded-xl border border-[#CBE0D1] p-4">
-          <p className="text-[11px] font-semibold text-[#234B31] uppercase">Total Sudah Dibayar</p>
-          <p className="text-xl font-mono font-bold text-[#234B31] tabular-nums mt-1">
+        <div className="bg-[#ECFDF5] rounded-xl border border-[#A7F3D0] p-4">
+          <p className="text-[11px] font-semibold text-[#047857] uppercase">Total Sudah Dibayar</p>
+          <p className="text-xl font-mono font-bold text-[#047857] tabular-nums mt-1">
             {formatRupiah(totalTerbayar)}
           </p>
         </div>
-        <div className="bg-[#FBF0E6] rounded-xl border border-[#F0D5BC] p-4">
-          <p className="text-[11px] font-semibold text-[#9A4D1A] uppercase">Total Sisa Piutang</p>
-          <p className="text-xl font-mono font-bold text-[#9A4D1A] tabular-nums mt-1">
+        <div className="bg-[#FFFBEB] rounded-xl border border-[#FDE68A] p-4">
+          <p className="text-[11px] font-semibold text-[#B45309] uppercase">Total Sisa Piutang</p>
+          <p className="text-xl font-mono font-bold text-[#B45309] tabular-nums mt-1">
             {formatRupiah(totalSisa)}
           </p>
         </div>
       </div>
 
-      {/* Filter Bar */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 flex flex-wrap items-center gap-3">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 flex flex-wrap items-center gap-3">
         <SearchInput
           value={search}
           onChange={setSearch}
@@ -312,13 +308,12 @@ export function PaymentsPage({
         )}
       </div>
 
-      {/* View 1: Tagihan & Invoice */}
       {viewMode === 'tagihan' && (
-        <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                   <th className="py-3 px-4 text-left">No. PR / PO</th>
                   <th className="py-3 px-4 text-left">Customer & Dept</th>
                   <th className="py-3 px-4 text-right">Total Tagihan</th>
@@ -328,12 +323,12 @@ export function PaymentsPage({
                   <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#ECE7DE]">
+              <tbody className="divide-y divide-[#F1F5F9]">
                 {filteredSummaries.map((s) => (
-                  <tr key={s.order.id} className="hover:bg-[#FAF8F4]">
+                  <tr key={s.order.id} className="hover:bg-[#F8FAFC]">
                     <td className="py-3 px-4 whitespace-nowrap">
-                      <p className="font-mono font-bold text-[#2C553A]">{s.order.noPr}</p>
-                      <p className="font-mono text-[11px] text-[#181715]">
+                      <p className="font-mono font-bold text-[#059669]">{s.order.noPr}</p>
+                      <p className="font-mono text-[11px] text-[#0F172A]">
                         {s.order.invoiceNumber ||
                           generateInvoiceNumber(
                             s.order.customerName,
@@ -341,24 +336,24 @@ export function PaymentsPage({
                             s.order.orderDate
                           )}
                       </p>
-                      <p className="text-[10px] text-[#8A8379]">
+                      <p className="text-[10px] text-[#94A3B8]">
                         {s.order.noPo} • {formatDateID(s.order.orderDate)}
                       </p>
                     </td>
                     <td className="py-3 px-4">
-                      <p className="font-semibold text-[#181715]">{s.order.customerName}</p>
-                      <p className="text-xs text-[#6C665E]">{s.order.department}</p>
+                      <p className="font-semibold text-[#0F172A]">{s.order.customerName}</p>
+                      <p className="text-xs text-[#64748B]">{s.order.department}</p>
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                       {formatRupiah(s.order.totalAmount)}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono font-semibold text-[#2C553A] tabular-nums whitespace-nowrap">
+                    <td className="py-3 px-4 text-right font-mono font-semibold text-[#059669] tabular-nums whitespace-nowrap">
                       {formatRupiah(s.paidAmount)}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                       <span
                         className={
-                          s.remainingAmount === 0 ? 'text-[#2C553A]' : 'text-[#9A4D1A]'
+                          s.remainingAmount === 0 ? 'text-[#059669]' : 'text-[#B45309]'
                         }
                       >
                         {formatRupiah(s.remainingAmount)}
@@ -373,19 +368,19 @@ export function PaymentsPage({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           onClick={() => onOpenInvoice(s)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-[#DCD5C9] bg-[#F9F7F3] text-[#181715] hover:bg-[#ECE7DE] cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
                         >
                           <FileText className="w-3.5 h-3.5" /> Invoice
                         </button>
                         {s.remainingAmount > 0 ? (
                           <button
                             onClick={() => openNewPayment(s.order.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[#2C553A] text-white hover:bg-[#21422C] cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
                           >
                             <CreditCard className="w-3.5 h-3.5" /> Bayar
                           </button>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#2C553A]">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#059669]">
                             <CheckCircle2 className="w-3.5 h-3.5" /> Lunas
                           </span>
                         )}
@@ -399,9 +394,8 @@ export function PaymentsPage({
         </div>
       )}
 
-      {/* View 2: Riwayat Pembayaran & Kwitansi */}
       {viewMode === 'riwayat' && (
-        <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
           {filteredPayments.length === 0 ? (
             <EmptyState
               title="Belum ada riwayat pembayaran"
@@ -411,7 +405,7 @@ export function PaymentsPage({
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-3 px-4 text-left">Tanggal</th>
                     <th className="py-3 px-4 text-left">No. Kwitansi</th>
                     <th className="py-3 px-4 text-left">No. PR / Customer</th>
@@ -421,26 +415,26 @@ export function PaymentsPage({
                     <th className="py-3 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
+                <tbody className="divide-y divide-[#F1F5F9]">
                   {filteredPayments.map((pay) => {
                     const summary = orderSummaries.find((s) => s.order.id === pay.orderId);
                     return (
-                      <tr key={pay.id} className="hover:bg-[#FAF8F4]">
-                        <td className="py-3 px-4 whitespace-nowrap text-[#6C665E]">
+                      <tr key={pay.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-4 whitespace-nowrap text-[#64748B]">
                           {formatDateID(pay.paymentDate)}
                         </td>
-                        <td className="py-3 px-4 font-mono font-bold text-[#181715] whitespace-nowrap">
+                        <td className="py-3 px-4 font-mono font-bold text-[#0F172A] whitespace-nowrap">
                           {pay.receiptNumber}
                         </td>
                         <td className="py-3 px-4">
-                          <p className="font-mono font-semibold text-[#2C553A]">{pay.noPr}</p>
-                          <p className="text-xs text-[#6C665E]">{pay.customerName}</p>
+                          <p className="font-mono font-semibold text-[#059669]">{pay.noPr}</p>
+                          <p className="text-xs text-[#64748B]">{pay.customerName}</p>
                         </td>
                         <td className="py-3 px-4">
                           <Badge color="blue">{pay.paymentMethod}</Badge>
                         </td>
-                        <td className="py-3 px-4 text-[#47423B] whitespace-nowrap">{pay.pic}</td>
-                        <td className="py-3 px-4 text-right font-mono font-bold text-[#2C553A] tabular-nums whitespace-nowrap">
+                        <td className="py-3 px-4 text-[#334155] whitespace-nowrap">{pay.pic}</td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-[#059669] tabular-nums whitespace-nowrap">
                           {formatRupiah(pay.amount)}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -451,7 +445,7 @@ export function PaymentsPage({
                             extra={
                               <button
                                 onClick={() => onOpenKwitansi(pay, summary)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-lg bg-[#E8F0EA] text-[#234B31] border border-[#CBE0D1] hover:bg-[#dce9df] cursor-pointer mr-1"
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-lg bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0] hover:bg-[#D1FAE5] cursor-pointer mr-1"
                                 title="Cetak Kwitansi"
                               >
                                 <Receipt className="w-3.5 h-3.5" /> Kwitansi
@@ -469,7 +463,6 @@ export function PaymentsPage({
         </div>
       )}
 
-      {/* Modal Form Pembayaran — Nominal Default 0 & Tidak Boleh Melebihi Sisa */}
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
@@ -485,7 +478,7 @@ export function PaymentsPage({
             <button
               type="button"
               onClick={() => setFormOpen(false)}
-              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#ECE7DE] cursor-pointer"
+              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
             >
               Batal
             </button>
@@ -493,7 +486,7 @@ export function PaymentsPage({
               type="submit"
               form="payment-form"
               disabled={saving || isOverLimit || amount <= 0}
-              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               {saving ? 'Menyimpan...' : 'Simpan Pembayaran'}
             </button>
@@ -502,7 +495,7 @@ export function PaymentsPage({
       >
         <form id="payment-form" onSubmit={handleSave} className="space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+            <label className="block text-xs font-semibold text-[#64748B] mb-1">
               Pilih Nomor PR *
             </label>
             <SearchableSelect
@@ -515,22 +508,22 @@ export function PaymentsPage({
           </div>
 
           {selectedOrderSummary && (
-            <div className="grid grid-cols-3 gap-2 bg-[#F9F7F3] border border-[#E2DCD2] rounded-xl p-3 text-xs">
+            <div className="grid grid-cols-3 gap-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 text-xs">
               <div>
-                <p className="text-[#6C665E]">Total Tagihan</p>
-                <p className="font-mono font-bold text-[#181715] tabular-nums mt-0.5">
+                <p className="text-[#64748B]">Total Tagihan</p>
+                <p className="font-mono font-bold text-[#0F172A] tabular-nums mt-0.5">
                   {formatRupiah(selectedOrderSummary.order.totalAmount)}
                 </p>
               </div>
               <div>
-                <p className="text-[#6C665E]">Sudah Dibayar</p>
-                <p className="font-mono font-bold text-[#2C553A] tabular-nums mt-0.5">
+                <p className="text-[#64748B]">Sudah Dibayar</p>
+                <p className="font-mono font-bold text-[#059669] tabular-nums mt-0.5">
                   {formatRupiah(selectedOrderSummary.paidAmount)}
                 </p>
               </div>
               <div>
-                <p className="text-[#6C665E]">Sisa Tagihan</p>
-                <p className="font-mono font-bold text-[#9A4D1A] tabular-nums mt-0.5">
+                <p className="text-[#64748B]">Sisa Tagihan</p>
+                <p className="font-mono font-bold text-[#B45309] tabular-nums mt-0.5">
                   {formatRupiah(maxAllowedAmount)}
                 </p>
               </div>
@@ -539,9 +532,9 @@ export function PaymentsPage({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="flex items-center justify-between text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
                 <span>No. Kwitansi *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E8F0EA] text-[#234B31] text-[9px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
                   AUTO
                 </span>
               </label>
@@ -553,7 +546,7 @@ export function PaymentsPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Tanggal Bayar *
               </label>
               <input
@@ -561,22 +554,21 @@ export function PaymentsPage({
                 required
                 value={paymentDate}
                 onChange={(e) => setPaymentDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
           </div>
 
-          {/* Nominal Bayar (Default 0 + Live Sisa) */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-xs font-semibold text-[#6C665E]">
+              <label className="text-xs font-semibold text-[#64748B]">
                 Nominal Bayar (Rp) *
               </label>
               {maxAllowedAmount > 0 && (
                 <button
                   type="button"
                   onClick={() => setAmount(maxAllowedAmount)}
-                  className="text-[11px] font-semibold text-[#2C553A] hover:underline cursor-pointer"
+                  className="text-[11px] font-semibold text-[#059669] hover:underline cursor-pointer"
                 >
                   Isi Lunas ({formatRupiah(maxAllowedAmount)})
                 </button>
@@ -591,15 +583,15 @@ export function PaymentsPage({
             />
 
             {isOverLimit ? (
-              <div className="mt-2 p-2.5 rounded-xl bg-[#FCECEC] border border-[#F2C9C9] text-[#9E2A2B] text-xs flex items-center gap-2 font-semibold">
+              <div className="mt-2 p-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] text-xs flex items-center gap-2 font-semibold">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 Nominal tidak boleh melebihi sisa tagihan ({formatRupiah(maxAllowedAmount)})!
               </div>
             ) : (
               selectedOrderSummary && (
-                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#181715] text-white text-xs">
-                  <span className="text-[#D4CEC3]">Sisa Tagihan Setelah Pembayaran Ini:</span>
-                  <span className="font-mono font-bold text-sm text-[#A3D9B1] tabular-nums">
+                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#059669] text-white text-xs">
+                  <span className="text-[#CBD5E1]">Sisa Tagihan Setelah Pembayaran Ini:</span>
+                  <span className="font-mono font-bold text-sm text-[#6EE7B7] tabular-nums">
                     {remainingAfterThisPayment === 0 && amount > 0
                       ? 'Rp 0 (LUNAS)'
                       : formatRupiah(remainingAfterThisPayment)}
@@ -611,7 +603,7 @@ export function PaymentsPage({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Payment Method *
               </label>
               <SearchableSelect
@@ -623,7 +615,7 @@ export function PaymentsPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 PIC Input *
               </label>
               <SearchableSelect
@@ -635,30 +627,29 @@ export function PaymentsPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 No. Referensi Transfer / Bukti
               </label>
               <input
                 value={referenceNo}
                 onChange={(e) => setReferenceNo(e.target.value)}
-                placeholder="Misal: TRF-BCA-9821"
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                placeholder="Masukkan no. referensi transfer / bukti"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">Catatan</label>
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">Catatan</label>
               <input
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Misal: Termin 1 / Pelunasan"
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                placeholder="Masukkan catatan pembayaran..."
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
           </div>
         </form>
       </Modal>
 
-      {/* Modal Detail Pembayaran */}
       <Modal
         open={!!viewPayment}
         onClose={() => setViewPayment(null)}
@@ -674,13 +665,13 @@ export function PaymentsPage({
                   setViewPayment(null);
                   onOpenKwitansi(p, s);
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#2C553A] text-white hover:bg-[#21422C] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
               >
                 <Receipt className="w-4 h-4" /> Cetak Kwitansi
               </button>
               <button
                 onClick={() => setViewPayment(null)}
-                className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] cursor-pointer"
+                className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] cursor-pointer"
               >
                 Tutup
               </button>
@@ -690,48 +681,48 @@ export function PaymentsPage({
       >
         {viewPayment && (
           <div className="space-y-3 text-sm">
-            <div className="bg-[#E8F0EA] border border-[#CBE0D1] rounded-xl p-4 text-center">
-              <p className="text-xs text-[#234B31] font-semibold uppercase">Nominal Diterima</p>
-              <p className="text-2xl font-mono font-bold text-[#234B31] tabular-nums mt-1">
+            <div className="bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl p-4 text-center">
+              <p className="text-xs text-[#047857] font-semibold uppercase">Nominal Diterima</p>
+              <p className="text-2xl font-mono font-bold text-[#047857] tabular-nums mt-1">
                 {formatRupiah(viewPayment.amount)}
               </p>
             </div>
-            <div className="divide-y divide-[#ECE7DE] border border-[#E2DCD2] rounded-xl px-4">
+            <div className="divide-y divide-[#F1F5F9] border border-[#E2E8F0] rounded-xl px-4">
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">No. Kwitansi</span>
+                <span className="text-[#64748B]">No. Kwitansi</span>
                 <span className="font-mono font-bold">{viewPayment.receiptNumber}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">No. PR / No. PO</span>
+                <span className="text-[#64748B]">No. PR / No. PO</span>
                 <span className="font-mono font-semibold">
                   {viewPayment.noPr} / {viewPayment.noPo}
                 </span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Customer</span>
+                <span className="text-[#64748B]">Customer</span>
                 <span className="font-semibold">{viewPayment.customerName}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Tanggal Bayar</span>
+                <span className="text-[#64748B]">Tanggal Bayar</span>
                 <span>{formatDateID(viewPayment.paymentDate)}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Payment Method</span>
+                <span className="text-[#64748B]">Payment Method</span>
                 <Badge color="blue">{viewPayment.paymentMethod}</Badge>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">PIC Input</span>
+                <span className="text-[#64748B]">PIC Input</span>
                 <span className="font-semibold">{viewPayment.pic}</span>
               </div>
               {viewPayment.referenceNo && (
                 <div className="py-2.5 flex justify-between">
-                  <span className="text-[#6C665E]">No. Referensi</span>
+                  <span className="text-[#64748B]">No. Referensi</span>
                   <span>{viewPayment.referenceNo}</span>
                 </div>
               )}
               {viewPayment.notes && (
                 <div className="py-2.5 flex justify-between gap-4">
-                  <span className="text-[#6C665E]">Catatan</span>
+                  <span className="text-[#64748B]">Catatan</span>
                   <span className="text-right">{viewPayment.notes}</span>
                 </div>
               )}

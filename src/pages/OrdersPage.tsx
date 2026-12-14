@@ -8,6 +8,14 @@ import {
   Unlock,
   Leaf,
   Apple,
+  Package,
+  Truck,
+  CheckSquare,
+  Square,
+  AlertTriangle,
+  Split,
+  CheckCircle2,
+  XCircle,
 } from 'lucide-react';
 import {
   ActionButtons,
@@ -19,13 +27,19 @@ import {
   SectionHeader,
 } from '../components/ui';
 import { CurrencyInput } from '../components/CurrencyInput';
+import { DecimalInput } from '../components/DecimalInput';
 import { SearchableSelect, type SelectOption } from '../components/SearchableSelect';
-import type {
-  DatabaseState,
-  OrderLineItem,
-  OrderPaymentSummary,
-  ProductCategory,
-  SalesOrder,
+import { SuratJalanModal } from '../components/SuratJalanModal';
+import {
+  normalizeProductName,
+  PRODUCT_CATEGORY_PRESETS,
+  type DatabaseState,
+  type OrderItemFulfillmentStatus,
+  type OrderLineItem,
+  type OrderPaymentSummary,
+  type ProductCategory,
+  type ProductInventorySummary,
+  type SalesOrder,
 } from '../../shared/types';
 import {
   formatDateID,
@@ -33,6 +47,7 @@ import {
   formatRupiah,
   generateId,
   generateInvoiceNumber,
+  generateSuratJalanNumber,
   todayISO,
 } from '../../shared/formatters';
 
@@ -44,11 +59,16 @@ interface EditableLine {
   unitUnlocked: boolean;
   qty: number;
   catalogPrice: number;
+  priceFromCustomer: boolean;
+  buyerPic: string;
+  fulfillmentStatus: OrderItemFulfillmentStatus;
 }
 
 export function OrdersPage({
   db,
   orderSummaries,
+  inventoryByProduct,
+  canViewFinance = true,
   onCreateOrder,
   onUpdateOrder,
   onDeleteOrder,
@@ -57,6 +77,8 @@ export function OrdersPage({
 }: {
   db: DatabaseState;
   orderSummaries: OrderPaymentSummary[];
+  inventoryByProduct: Map<string, ProductInventorySummary>;
+  canViewFinance?: boolean;
   onCreateOrder: (order: Partial<SalesOrder>) => Promise<void>;
   onUpdateOrder: (id: string, order: Partial<SalesOrder>) => Promise<void>;
   onDeleteOrder: (id: string) => Promise<void>;
@@ -66,12 +88,19 @@ export function OrdersPage({
   const [search, setSearch] = useState('');
   const [filterDept, setFilterDept] = useState('ALL');
   const [filterStatus, setFilterStatus] = useState('ALL');
+  const [filterDelivery, setFilterDelivery] = useState('ALL');
   const [filterPic, setFilterPic] = useState('ALL');
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingOrder, setEditingOrder] = useState<SalesOrder | null>(null);
   const [viewSummary, setViewSummary] = useState<OrderPaymentSummary | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SalesOrder | null>(null);
+
+  const [fulfillOrder, setFulfillOrder] = useState<SalesOrder | null>(null);
+  const [fulfillItems, setFulfillItems] = useState<OrderLineItem[]>([]);
+  const [shipDate, setShipDate] = useState(todayISO());
+  const [fulfillSaving, setFulfillSaving] = useState(false);
+  const [sjOrder, setSjOrder] = useState<SalesOrder | null>(null);
 
   const [noPo, setNoPo] = useState('');
   const [noPr, setNoPr] = useState('');
@@ -84,6 +113,68 @@ export function OrdersPage({
   const [lines, setLines] = useState<EditableLine[]>([]);
   const [saving, setSaving] = useState(false);
 
+  const lookupCustomerPrice = (custName: string, prodId: string) => {
+    const prod = db.products.find((p) => p.id === prodId);
+    if (!prod) return null;
+    const targetCust = custName.trim().toUpperCase();
+    const targetProdNorm = normalizeProductName(prod.name);
+    const match = (db.customerPrices || []).find(
+      (cp) =>
+        cp.customerName.trim().toUpperCase() === targetCust &&
+        (cp.productId === prod.id || normalizeProductName(cp.productName) === targetProdNorm)
+    );
+    if (match && match.sellPrice > 0) {
+      return {
+        price: match.sellPrice,
+        unit: match.unit || prod.unit,
+        fromCustomer: true,
+      };
+    }
+    return {
+      price: prod.catalogPrice,
+      unit: prod.unit,
+      fromCustomer: false,
+    };
+  };
+
+  const allCategories = useMemo(() => {
+    const set = new Set<string>(PRODUCT_CATEGORY_PRESETS);
+    db.products.forEach((p) => p.category && set.add(p.category));
+    return Array.from(set);
+  }, [db.products]);
+
+  const productsByCategory = useMemo(() => {
+    const map: Record<string, typeof db.products> = {};
+    for (const c of allCategories) map[c] = [];
+    for (const p of db.products) {
+      const cat = p.category || 'Lainnya';
+      if (!map[cat]) map[cat] = [];
+      map[cat].push(p);
+    }
+    return map;
+  }, [db.products, allCategories]);
+
+  const productOptionsByCat = useMemo(() => {
+    const res: Record<string, SelectOption[]> = {};
+    for (const [cat, prods] of Object.entries(productsByCategory)) {
+      res[cat] = prods.map((p) => {
+        const custInfo = customerName ? lookupCustomerPrice(customerName, p.id) : null;
+        const effectivePrice = custInfo ? custInfo.price : p.catalogPrice;
+        const effectiveUnit = custInfo ? custInfo.unit : p.unit;
+        const avail = inventoryByProduct.get(p.id)?.currentQty || 0;
+        return {
+          value: p.id,
+          label: p.name,
+          badge: `${effectiveUnit} • Stok ${formatNumber(avail)}`,
+          sublabel: `${p.code} • ${custInfo?.fromCustomer ? 'Harga Customer' : 'Katalog'} ${formatRupiah(effectivePrice)}/${effectiveUnit}`,
+          imageUrl: p.imageUrl,
+          searchText: `${p.code} ${p.name} ${effectiveUnit} ${p.category}`,
+        };
+      });
+    }
+    return res;
+  }, [productsByCategory, customerName, db.customerPrices, inventoryByProduct]);
+
   const customerSelectOptions = useMemo<SelectOption[]>(
     () =>
       db.customers.map((c) => {
@@ -93,18 +184,20 @@ export function OrdersPage({
             : c.defaultDepartment
               ? [c.defaultDepartment]
               : [];
+        const customPriceCount = (db.customerPrices || []).filter(
+          (cp) => cp.customerName.trim().toUpperCase() === c.name.trim().toUpperCase()
+        ).length;
         return {
           value: c.name,
           label: c.name,
-          badge: `${depts.length} Dept`,
+          badge: customPriceCount > 0 ? `${customPriceCount} harga` : `${depts.length} Dept`,
           sublabel: c.address || 'Alamat belum diatur',
           searchText: `${c.name} ${c.address || ''} ${depts.join(' ')}`,
         };
       }),
-    [db.customers]
+    [db.customers, db.customerPrices]
   );
 
-  // Departemen otomatis menyesuaikan Customer yang dipilih (alamat otomatis sama!)
   const availableDepartmentsForCustomer = useMemo(() => {
     const matched = db.customers.find((c) => c.name === customerName);
     const set = new Set<string>();
@@ -112,42 +205,10 @@ export function OrdersPage({
       if (matched.departments) matched.departments.forEach((d) => set.add(d));
       if (matched.defaultDepartment) set.add(matched.defaultDepartment);
     }
-    if (set.size === 0) {
-      db.departments.forEach((d) => set.add(d.name));
-    }
+    if (set.size === 0) db.departments.forEach((d) => set.add(d.name));
     if (department && !set.has(department)) set.add(department);
     return Array.from(set);
   }, [db.customers, db.departments, customerName, department]);
-
-  const productsByCategory = useMemo(
-    () => ({
-      Sayur: db.products.filter((p) => p.category === 'Sayur'),
-      Buah: db.products.filter((p) => p.category === 'Buah'),
-    }),
-    [db.products]
-  );
-
-  const productOptionsByCat = useMemo<Record<ProductCategory, SelectOption[]>>(
-    () => ({
-      Sayur: productsByCategory.Sayur.map((p) => ({
-        value: p.id,
-        label: p.name,
-        badge: p.unit,
-        sublabel: `${p.code} • Katalog ${formatRupiah(p.catalogPrice)}/${p.unit}`,
-        imageUrl: p.imageUrl,
-        searchText: `${p.code} ${p.name} ${p.unit}`,
-      })),
-      Buah: productsByCategory.Buah.map((p) => ({
-        value: p.id,
-        label: p.name,
-        badge: p.unit,
-        sublabel: `${p.code} • Katalog ${formatRupiah(p.catalogPrice)}/${p.unit}`,
-        imageUrl: p.imageUrl,
-        searchText: `${p.code} ${p.name} ${p.unit}`,
-      })),
-    }),
-    [productsByCategory]
-  );
 
   const nextPrNumber = () => {
     const ym = todayISO().slice(0, 7).replace('-', '');
@@ -176,6 +237,12 @@ export function OrdersPage({
     { value: 'LUNAS', label: 'Lunas' },
   ];
 
+  const deliveryFilterOptions: SelectOption[] = [
+    { value: 'ALL', label: 'Semua Pengiriman' },
+    { value: 'UNSHIPPED', label: 'Belum Kirim / Ceklis' },
+    { value: 'SHIPPED', label: 'Sudah Terkirim (SJ)' },
+  ];
+
   const picFilterOptions = useMemo<SelectOption[]>(
     () => [
       { value: 'ALL', label: 'Semua PIC' },
@@ -184,51 +251,91 @@ export function OrdersPage({
     [db.pics]
   );
 
-  const picFormOptions = useMemo<SelectOption[]>(
-    () => db.pics.map((p) => ({ value: p.name, label: p.name, sublabel: p.role })),
-    [db.pics]
-  );
+  const picFormOptions = useMemo<SelectOption[]>(() => {
+    const map = new Map<string, SelectOption>();
+    for (const p of db.pics) {
+      if (!p.name) continue;
+      map.set(p.name.trim().toLowerCase(), {
+        value: p.name,
+        label: p.name,
+        sublabel: p.role || 'PIC',
+      });
+    }
+    for (const u of db.users || []) {
+      const name = u.fullName?.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          value: name,
+          label: name,
+          sublabel: u.role || 'Karyawan',
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [db.pics, db.users]);
 
   const unitOptions = useMemo<SelectOption[]>(
     () => db.units.map((u) => ({ value: u.name, label: u.name, sublabel: u.description })),
     [db.units]
   );
 
-  const categoryOptions: SelectOption[] = [
-    { value: 'Sayur', label: 'Sayur' },
-    { value: 'Buah', label: 'Buah' },
-  ];
+  const categoryOptions = useMemo<SelectOption[]>(
+    () => allCategories.map((c) => ({ value: c, label: c })),
+    [allCategories]
+  );
 
-  const makeBlankLine = (category: ProductCategory = 'Sayur'): EditableLine => {
-    const first = productsByCategory[category][0];
-    return {
-      id: generateId('oi'),
-      category,
-      productId: first?.id || '',
-      unit: first?.unit || 'Kg',
-      unitUnlocked: false,
-      qty: 1,
-      catalogPrice: first?.catalogPrice || 0,
-    };
-  };
+  const pendingShortfalls = useMemo(() => {
+    const alerts: Array<{
+      order: SalesOrder;
+      item: OrderLineItem;
+      available: number;
+      shortfall: number;
+    }> = [];
+    for (const order of db.orders) {
+      const isShipped = order.deliveryStatus === undefined || order.deliveryStatus === 'SHIPPED';
+      if (isShipped) continue;
+      for (const item of order.items) {
+        if (item.fulfillmentStatus === 'CANCELED') continue;
+        const avail = inventoryByProduct.get(item.productId)?.currentQty || 0;
+        if (avail < item.qty) {
+          alerts.push({
+            order,
+            item,
+            available: avail,
+            shortfall: Number((item.qty - avail).toFixed(4)),
+          });
+        }
+      }
+    }
+    return alerts;
+  }, [db.orders, inventoryByProduct]);
+
+  const makeBlankLine = (category: ProductCategory): EditableLine => ({
+    id: generateId('oi'),
+    category,
+    productId: '',
+    unit: '',
+    unitUnlocked: false,
+    qty: 0,
+    catalogPrice: 0,
+    priceFromCustomer: false,
+    buyerPic: '',
+    fulfillmentStatus: 'PENDING',
+  });
 
   const openCreateModal = () => {
     setEditingOrder(null);
     setNoPo('');
     setNoPr(nextPrNumber());
     setOrderDate(todayISO());
-    const defaultCust = db.customers[0];
-    setCustomerName(defaultCust?.name || '');
-    setCustomerAddress(defaultCust?.address || '');
-    const firstDept =
-      (defaultCust?.departments && defaultCust.departments[0]) ||
-      defaultCust?.defaultDepartment ||
-      db.departments[0]?.name ||
-      '';
-    setDepartment(firstDept);
-    setPic(db.pics[0]?.name || '');
+    setCustomerName('');
+    setCustomerAddress('');
+    setDepartment('');
+    setPic('');
     setNotes('');
-    setLines([makeBlankLine('Sayur')]);
+    setLines([]);
     setFormOpen(true);
   };
 
@@ -252,6 +359,9 @@ export function OrdersPage({
         unitUnlocked: false,
         qty: item.qty,
         catalogPrice: item.catalogPrice,
+        priceFromCustomer: false,
+        buyerPic: item.buyerPic || order.pic,
+        fulfillmentStatus: item.fulfillmentStatus || 'PENDING',
       }))
     );
     setFormOpen(true);
@@ -272,6 +382,20 @@ export function OrdersPage({
     } else {
       setCustomerAddress('');
     }
+
+    setLines((prev) =>
+      prev.map((row) => {
+        if (!row.productId) return row;
+        const resolved = lookupCustomerPrice(name, row.productId);
+        if (!resolved) return row;
+        return {
+          ...row,
+          unit: row.unitUnlocked ? row.unit : resolved.unit,
+          catalogPrice: resolved.price,
+          priceFromCustomer: resolved.fromCustomer,
+        };
+      })
+    );
   };
 
   const updateLine = (idx: number, patch: Partial<EditableLine>) => {
@@ -280,19 +404,21 @@ export function OrdersPage({
         if (i !== idx) return row;
         const next = { ...row, ...patch };
 
-        if (patch.category && patch.category !== row.category) {
-          const first = productsByCategory[patch.category][0];
-          next.productId = first?.id || '';
-          next.unit = first?.unit || 'Kg';
-          next.catalogPrice = first?.catalogPrice || 0;
+        if (patch.category !== undefined && patch.category !== row.category) {
+          next.productId = '';
+          next.unit = '';
+          next.catalogPrice = 0;
+          next.priceFromCustomer = false;
           next.unitUnlocked = false;
         }
 
         if (patch.productId && patch.productId !== row.productId) {
           const prod = db.products.find((p) => p.id === patch.productId);
           if (prod) {
-            next.unit = prod.unit;
-            next.catalogPrice = prod.catalogPrice;
+            const resolved = lookupCustomerPrice(customerName, prod.id);
+            next.unit = resolved?.unit || prod.unit;
+            next.catalogPrice = resolved?.price ?? prod.catalogPrice;
+            next.priceFromCustomer = Boolean(resolved?.fromCustomer);
             next.category = prod.category;
             next.unitUnlocked = false;
           }
@@ -303,7 +429,10 @@ export function OrdersPage({
   };
 
   const grandTotal = useMemo(
-    () => lines.reduce((sum, l) => sum + (Number(l.qty) || 0) * (Number(l.catalogPrice) || 0), 0),
+    () =>
+      lines
+        .filter((l) => l.fulfillmentStatus !== 'CANCELED')
+        .reduce((sum, l) => sum + (Number(l.qty) || 0) * (Number(l.catalogPrice) || 0), 0),
     [lines]
   );
 
@@ -324,17 +453,23 @@ export function OrdersPage({
           productId: l.productId,
           productName: prod?.name || 'Barang',
           category: prod?.category || l.category,
-          unit: l.unit || prod?.unit || 'Kg',
+          unit: l.unit || prod?.unit || db.units[0]?.name || '',
           qty,
           catalogPrice: price,
           subtotal: price * qty,
+          buyerPic: l.buyerPic.trim() || pic.trim(),
+          fulfillmentStatus: l.fulfillmentStatus || 'PENDING',
         };
       });
 
     if (validItems.length === 0) {
-      alert('Tambahkan minimal 1 rincian barang sayur atau buah dengan Qty > 0.');
+      alert('Tambahkan minimal 1 rincian barang dengan Qty > 0.');
       return;
     }
+
+    const activeTotal = validItems
+      .filter((i) => i.fulfillmentStatus !== 'CANCELED')
+      .reduce((s, i) => s + i.subtotal, 0);
 
     setSaving(true);
     try {
@@ -347,8 +482,12 @@ export function OrdersPage({
         department: department.trim(),
         pic: pic.trim(),
         items: validItems,
-        totalAmount: validItems.reduce((s, i) => s + i.subtotal, 0),
+        totalAmount: activeTotal,
         notes: notes.trim(),
+        deliveryStatus: editingOrder ? editingOrder.deliveryStatus || 'DRAFT' : 'DRAFT',
+        deliveryDate: editingOrder?.deliveryDate,
+        suratJalanNumber: editingOrder?.suratJalanNumber,
+        batchLabel: editingOrder?.batchLabel || 'Kloter 1',
       };
       if (editingOrder) {
         await onUpdateOrder(editingOrder.id, payload);
@@ -361,6 +500,155 @@ export function OrdersPage({
     }
   };
 
+  const openFulfillModal = (order: SalesOrder) => {
+    setFulfillOrder(order);
+    setFulfillItems(
+      order.items.map((it) => ({
+        ...it,
+        fulfillmentStatus:
+          it.fulfillmentStatus || (order.deliveryStatus === 'SHIPPED' ? 'READY' : 'PENDING'),
+      }))
+    );
+    setShipDate(order.deliveryDate || todayISO());
+  };
+
+  const toggleFulfillItem = (itemId: string, status: OrderItemFulfillmentStatus) => {
+    setFulfillItems((prev) =>
+      prev.map((it) => (it.id === itemId ? { ...it, fulfillmentStatus: status } : it))
+    );
+  };
+
+  const readyItemsCount = fulfillItems.filter((i) => i.fulfillmentStatus === 'READY').length;
+  const unreadyItems = fulfillItems.filter((i) => i.fulfillmentStatus !== 'READY');
+  const allReadyToShip = fulfillItems.length > 0 && unreadyItems.length === 0;
+
+  const handleSaveChecklistOnly = async () => {
+    if (!fulfillOrder) return;
+    setFulfillSaving(true);
+    try {
+      const nextDeliveryStatus =
+        fulfillOrder.deliveryStatus === 'SHIPPED'
+          ? 'SHIPPED'
+          : allReadyToShip
+            ? 'READY_TO_SHIP'
+            : 'DRAFT';
+      const activeTotal = fulfillItems
+        .filter((i) => i.fulfillmentStatus !== 'CANCELED')
+        .reduce((s, i) => s + i.subtotal, 0);
+      await onUpdateOrder(fulfillOrder.id, {
+        items: fulfillItems,
+        totalAmount: activeTotal,
+        deliveryStatus: nextDeliveryStatus,
+      });
+      setFulfillOrder(null);
+    } finally {
+      setFulfillSaving(false);
+    }
+  };
+
+  const handleSplitUnreadyToNextKloter = async () => {
+    if (!fulfillOrder) return;
+    const readyList = fulfillItems.filter((i) => i.fulfillmentStatus === 'READY');
+    const pendingList = fulfillItems.filter((i) => i.fulfillmentStatus !== 'READY');
+
+    if (readyList.length === 0) {
+      alert('Ceklis minimal 1 barang yang READY terlebih dahulu sebelum memindahkan sisanya ke kloter berikutnya.');
+      return;
+    }
+    if (pendingList.length === 0) return;
+
+    setFulfillSaving(true);
+    try {
+      const basePr = fulfillOrder.noPr.replace(/-K\d+$/i, '');
+      const existingBatchCount = db.orders.filter(
+        (o) => o.noPr === basePr || o.noPr.startsWith(`${basePr}-K`)
+      ).length;
+      const nextKloterNum = existingBatchCount + 1;
+      const nextPr = `${basePr}-K${nextKloterNum}`;
+
+      const readyTotal = readyList.reduce((s, i) => s + i.subtotal, 0);
+      await onUpdateOrder(fulfillOrder.id, {
+        items: readyList,
+        totalAmount: readyTotal,
+        deliveryStatus: 'READY_TO_SHIP',
+        batchLabel: fulfillOrder.batchLabel || 'Kloter 1',
+      });
+
+      const nextItems: OrderLineItem[] = pendingList.map((it) => ({
+        ...it,
+        id: generateId('oi'),
+        fulfillmentStatus: 'PENDING',
+      }));
+      const nextTotal = nextItems.reduce((s, i) => s + i.subtotal, 0);
+      await onCreateOrder({
+        noPo: fulfillOrder.noPo,
+        noPr: nextPr,
+        orderDate: todayISO(),
+        customerName: fulfillOrder.customerName,
+        customerAddress: fulfillOrder.customerAddress,
+        department: fulfillOrder.department,
+        pic: fulfillOrder.pic,
+        items: nextItems,
+        totalAmount: nextTotal,
+        notes: `Kloter susulan dari ${fulfillOrder.noPr} (${nextItems.length} barang belum ready).`,
+        deliveryStatus: 'DRAFT',
+        batchLabel: `Kloter ${nextKloterNum} (Susulan)`,
+        parentOrderId: fulfillOrder.id,
+      });
+
+      setFulfillItems(readyList);
+      setFulfillOrder({
+        ...fulfillOrder,
+        items: readyList,
+        totalAmount: readyTotal,
+        deliveryStatus: 'READY_TO_SHIP',
+      });
+    } finally {
+      setFulfillSaving(false);
+    }
+  };
+
+  const handleMarkShipped = async () => {
+    if (!fulfillOrder) return;
+    if (!allReadyToShip) {
+      alert(
+        'Masih ada barang yang belum READY. Ceklis semua barang yang siap, atau klik "Pindah Sisa ke Kloter Berikutnya" terlebih dahulu.'
+      );
+      return;
+    }
+    setFulfillSaving(true);
+    try {
+      const deliveryDate = shipDate || todayISO();
+      const sjNo =
+        fulfillOrder.suratJalanNumber ||
+        generateSuratJalanNumber(
+          fulfillOrder.customerName,
+          fulfillOrder.invoiceSeq || 1,
+          deliveryDate
+        );
+      const activeTotal = fulfillItems.reduce((s, i) => s + i.subtotal, 0);
+      await onUpdateOrder(fulfillOrder.id, {
+        items: fulfillItems,
+        totalAmount: activeTotal,
+        deliveryStatus: 'SHIPPED',
+        deliveryDate,
+        suratJalanNumber: sjNo,
+      });
+      const shippedSnapshot: SalesOrder = {
+        ...fulfillOrder,
+        items: fulfillItems,
+        totalAmount: activeTotal,
+        deliveryStatus: 'SHIPPED',
+        deliveryDate,
+        suratJalanNumber: sjNo,
+      };
+      setFulfillOrder(null);
+      setSjOrder(shippedSnapshot);
+    } finally {
+      setFulfillSaving(false);
+    }
+  };
+
   const filtered = useMemo(() => {
     return orderSummaries.filter((s) => {
       const q = search.toLowerCase().trim();
@@ -368,17 +656,27 @@ export function OrdersPage({
         const match =
           s.order.noPo.toLowerCase().includes(q) ||
           s.order.noPr.toLowerCase().includes(q) ||
+          (s.order.suratJalanNumber || '').toLowerCase().includes(q) ||
           s.order.customerName.toLowerCase().includes(q) ||
           s.order.department.toLowerCase().includes(q) ||
-          s.order.items.some((i) => i.productName.toLowerCase().includes(q));
+          s.order.items.some(
+            (i) =>
+              i.productName.toLowerCase().includes(q) ||
+              (i.buyerPic || '').toLowerCase().includes(q)
+          );
         if (!match) return false;
       }
       if (filterDept !== 'ALL' && s.order.department !== filterDept) return false;
       if (filterStatus !== 'ALL' && s.status !== filterStatus) return false;
       if (filterPic !== 'ALL' && s.order.pic !== filterPic) return false;
+      if (filterDelivery !== 'ALL') {
+        const isShipped = s.order.deliveryStatus === undefined || s.order.deliveryStatus === 'SHIPPED';
+        if (filterDelivery === 'SHIPPED' && !isShipped) return false;
+        if (filterDelivery === 'UNSHIPPED' && isShipped) return false;
+      }
       return true;
     });
-  }, [orderSummaries, search, filterDept, filterStatus, filterPic]);
+  }, [orderSummaries, search, filterDept, filterStatus, filterPic, filterDelivery]);
 
   const totalFilteredValue = filtered.reduce((s, o) => s + o.order.totalAmount, 0);
   const totalFilteredRemaining = filtered.reduce((s, o) => s + o.remainingAmount, 0);
@@ -386,12 +684,12 @@ export function OrdersPage({
   return (
     <div className="space-y-5">
       <SectionHeader
-        title="Pesanan Customer (PO & PR)"
-        subtitle="Catat order sayur & buah per No. PO / No. PR. Pilih barang cepat lewat pencarian — satuan & harga otomatis mengikuti katalog."
+        title="Pesanan Customer (PO / PR & Surat Jalan)"
+        subtitle="Catat order dengan PIC pembeli per barang & harga otomatis per customer. Ceklis kesiapan barang, pindahkan barang kurang ke kloter selanjutnya, cetak Surat Jalan, dan stok otomatis terpotong saat dikirim."
         actions={
           <button
             onClick={openCreateModal}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] transition cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             Buat Pesanan Baru
@@ -399,20 +697,58 @@ export function OrdersPage({
         }
       />
 
-      {/* Filter Bar — Semua Dropdown Custom Rounded */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 flex flex-wrap items-center gap-3">
+      {pendingShortfalls.length > 0 && (
+        <div className="p-4 rounded-2xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] space-y-2">
+          <div className="flex items-center gap-2 text-sm font-bold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            Alert Barang Kurang ({pendingShortfalls.length} item pada pesanan belum dikirim)
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {pendingShortfalls.slice(0, 6).map((sf) => (
+              <div
+                key={`${sf.order.id}-${sf.item.id}`}
+                className="bg-white/85 rounded-xl px-3 py-2 border border-[#FECACA] text-xs flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <p className="font-bold text-[#0F172A] truncate">{sf.item.productName}</p>
+                  <p className="text-[11px] text-[#64748B] truncate">
+                    {sf.order.noPr} • {sf.order.customerName}
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="font-mono font-bold text-[#DC2626]">
+                    Kurang {formatNumber(sf.shortfall)} {sf.item.unit}
+                  </p>
+                  <p className="text-[10px] text-[#64748B]">
+                    Stok {formatNumber(sf.available)} / Pesan {formatNumber(sf.item.qty)}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 flex flex-wrap items-center gap-3">
         <SearchInput
           value={search}
           onChange={setSearch}
-          placeholder="Cari No. PO, No. PR, No. Invoice, customer, atau nama barang..."
+          placeholder="Cari No. PO, No. PR, No. SJ, customer, barang, atau PIC pembeli..."
           className="flex-1 min-w-[240px]"
+        />
+        <SearchableSelect
+          searchable={false}
+          options={deliveryFilterOptions}
+          value={filterDelivery}
+          onChange={setFilterDelivery}
+          className="w-44"
         />
         <SearchableSelect
           searchable={false}
           options={deptFilterOptions}
           value={filterDept}
           onChange={setFilterDept}
-          className="w-48"
+          className="w-44"
         />
         <SearchableSelect
           searchable={false}
@@ -426,32 +762,30 @@ export function OrdersPage({
           options={picFilterOptions}
           value={filterPic}
           onChange={setFilterPic}
-          className="w-44"
+          className="w-40"
         />
       </div>
 
-      {/* Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="bg-white rounded-xl border border-[#E2DCD2] px-4 py-3 flex justify-between items-center">
-          <span className="text-xs font-medium text-[#6C665E]">Jumlah Pesanan</span>
-          <span className="text-base font-bold text-[#181715]">{filtered.length} Order</span>
+        <div className="bg-white rounded-xl border border-[#E2E8F0] px-4 py-3 flex justify-between items-center">
+          <span className="text-xs font-medium text-[#64748B]">Jumlah Pesanan</span>
+          <span className="text-base font-bold text-[#0F172A]">{filtered.length} Order</span>
         </div>
-        <div className="bg-white rounded-xl border border-[#E2DCD2] px-4 py-3 flex justify-between items-center">
-          <span className="text-xs font-medium text-[#6C665E]">Total Nilai Pesanan</span>
-          <span className="text-base font-mono font-bold text-[#2C553A] tabular-nums">
+        <div className="bg-white rounded-xl border border-[#E2E8F0] px-4 py-3 flex justify-between items-center">
+          <span className="text-xs font-medium text-[#64748B]">Total Nilai Pesanan</span>
+          <span className="text-base font-mono font-bold text-[#059669] tabular-nums">
             {formatRupiah(totalFilteredValue)}
           </span>
         </div>
-        <div className="bg-white rounded-xl border border-[#E2DCD2] px-4 py-3 flex justify-between items-center">
-          <span className="text-xs font-medium text-[#6C665E]">Sisa Belum Dibayar</span>
-          <span className="text-base font-mono font-bold text-[#9A4D1A] tabular-nums">
+        <div className="bg-white rounded-xl border border-[#E2E8F0] px-4 py-3 flex justify-between items-center">
+          <span className="text-xs font-medium text-[#64748B]">Sisa Belum Dibayar</span>
+          <span className="text-base font-mono font-bold text-[#B45309] tabular-nums">
             {formatRupiah(totalFilteredRemaining)}
           </span>
         </div>
       </div>
 
-      {/* Table */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
         {filtered.length === 0 ? (
           <EmptyState
             title="Belum ada pesanan ditemukan"
@@ -459,7 +793,7 @@ export function OrdersPage({
             action={
               <button
                 onClick={openCreateModal}
-                className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] cursor-pointer"
+                className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
               >
                 + Buat Pesanan Pertama
               </button>
@@ -469,109 +803,161 @@ export function OrdersPage({
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase tracking-wider text-[#6C665E]">
+                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase tracking-wider text-[#64748B]">
                   <th className="py-3 px-4 text-left">Tanggal</th>
-                  <th className="py-3 px-4 text-left">No. PR / No. PO</th>
+                  <th className="py-3 px-4 text-left">No. PR / No. PO / SJ</th>
                   <th className="py-3 px-4 text-left">Pemesan & Departemen</th>
-                  <th className="py-3 px-4 text-center">Item</th>
-                  <th className="py-3 px-4 text-left">PIC</th>
+                  <th className="py-3 px-4 text-center">Pengiriman & Ceklis</th>
                   <th className="py-3 px-4 text-right">Total Tagihan</th>
-                  <th className="py-3 px-4 text-right">Sisa Bayar</th>
-                  <th className="py-3 px-4 text-center">Status</th>
+                  <th className="py-3 px-4 text-center">Bayar</th>
                   <th className="py-3 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#ECE7DE]">
-                {filtered.map((s) => (
-                  <tr key={s.order.id} className="hover:bg-[#FAF8F4] transition">
-                    <td className="py-3 px-4 whitespace-nowrap text-[#6C665E]">
-                      {formatDateID(s.order.orderDate)}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <p className="font-mono font-bold text-[#2C553A]">{s.order.noPr}</p>
-                      <p className="font-mono text-[11px] text-[#181715]">
-                        {s.order.invoiceNumber ||
-                          generateInvoiceNumber(
-                            s.order.customerName,
-                            s.order.invoiceSeq || 1,
-                            s.order.orderDate
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {filtered.map((s) => {
+                  const isShipped =
+                    s.order.deliveryStatus === undefined || s.order.deliveryStatus === 'SHIPPED';
+                  const readyCount = s.order.items.filter(
+                    (i) => i.fulfillmentStatus === 'READY' || isShipped
+                  ).length;
+                  const totalItems = s.order.items.length;
+                  const hasShortfall =
+                    !isShipped &&
+                    s.order.items.some(
+                      (i) =>
+                        i.fulfillmentStatus !== 'CANCELED' &&
+                        (inventoryByProduct.get(i.productId)?.currentQty || 0) < i.qty
+                    );
+                  return (
+                    <tr key={s.order.id} className="hover:bg-[#F8FAFC] transition">
+                      <td className="py-3 px-4 whitespace-nowrap text-[#64748B] text-xs">
+                        <div>Pesan: {formatDateID(s.order.orderDate)}</div>
+                        {s.order.deliveryDate && (
+                          <div className="text-[#059669] font-semibold mt-0.5">
+                            Kirim: {formatDateID(s.order.deliveryDate)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-bold text-[#059669]">{s.order.noPr}</span>
+                          {s.order.batchLabel && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F1F5F9] text-[#334155] font-semibold">
+                              {s.order.batchLabel}
+                            </span>
                           )}
-                      </p>
-                      <p className="font-mono text-[10px] text-[#8A8379]">{s.order.noPo}</p>
-                    </td>
-                    <td className="py-3 px-4">
-                      <p className="font-semibold text-[#181715]">{s.order.customerName}</p>
-                      <p className="text-xs text-[#6C665E]">{s.order.department}</p>
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <Badge color="slate">{s.order.items.length} jenis</Badge>
-                    </td>
-                    <td className="py-3 px-4 text-[#47423B] whitespace-nowrap">{s.order.pic}</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-[#181715] tabular-nums whitespace-nowrap">
-                      {formatRupiah(s.order.totalAmount)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
-                      <span
-                        className={
-                          s.remainingAmount === 0 ? 'text-[#2C553A]' : 'text-[#9A4D1A]'
-                        }
-                      >
-                        {formatRupiah(s.remainingAmount)}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      {s.status === 'LUNAS' && <Badge color="emerald">Lunas</Badge>}
-                      {s.status === 'SEBAGIAN' && <Badge color="amber">Sebagian</Badge>}
-                      {s.status === 'BELUM_BAYAR' && <Badge color="rose">Belum Bayar</Badge>}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <ActionButtons
-                        onView={() => setViewSummary(s)}
-                        onEdit={() => openEditModal(s.order)}
-                        onDelete={() => setDeleteTarget(s.order)}
-                        extra={
-                          <>
-                            <button
-                              onClick={() => onOpenInvoice(s)}
-                              className="p-1.5 rounded-lg text-[#6C665E] hover:text-[#181715] hover:bg-[#ECE7DE] transition cursor-pointer"
-                              title="Cetak Invoice"
-                            >
-                              <FileText className="w-4 h-4" />
-                            </button>
-                            {s.remainingAmount > 0 && (
-                              <button
-                                onClick={() => onQuickPay(s)}
-                                className="p-1.5 rounded-lg text-[#6C665E] hover:text-[#2C553A] hover:bg-[#E8F0EA] transition cursor-pointer"
-                                title="Bayar No. PR ini"
-                              >
-                                <CreditCard className="w-4 h-4" />
-                              </button>
+                        </div>
+                        <p className="font-mono text-[11px] text-[#0F172A]">
+                          {s.order.invoiceNumber ||
+                            generateInvoiceNumber(
+                              s.order.customerName,
+                              s.order.invoiceSeq || 1,
+                              s.order.orderDate
                             )}
-                          </>
-                        }
-                      />
-                    </td>
-                  </tr>
-                ))}
+                        </p>
+                        <p className="font-mono text-[10px] text-[#94A3B8]">
+                          {s.order.noPo}
+                          {s.order.suratJalanNumber ? ` • ${s.order.suratJalanNumber}` : ''}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-[#0F172A]">{s.order.customerName}</p>
+                        <p className="text-xs text-[#64748B]">
+                          {s.order.department} • PIC: {s.order.pic}
+                        </p>
+                      </td>
+                      <td className="py-3 px-4 text-center whitespace-nowrap">
+                        <div className="flex flex-col items-center gap-1">
+                          {isShipped ? (
+                            <Badge color="emerald">Terkirim (Stok Dipotong)</Badge>
+                          ) : s.order.deliveryStatus === 'READY_TO_SHIP' ? (
+                            <Badge color="blue">Siap Kirim ({readyCount}/{totalItems})</Badge>
+                          ) : (
+                            <Badge color={hasShortfall ? 'rose' : 'amber'}>
+                              {hasShortfall
+                                ? `Kurang Stok (${readyCount}/${totalItems})`
+                                : `Ceklis (${readyCount}/${totalItems})`}
+                            </Badge>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openFulfillModal(s.order)}
+                            className="text-[11px] font-semibold text-[#0F172A] underline hover:text-[#059669] cursor-pointer"
+                          >
+                            {isShipped ? 'Lihat Ceklis / SJ' : 'Ceklis & Kirim →'}
+                          </button>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-bold text-[#0F172A] tabular-nums whitespace-nowrap">
+                        <div>{formatRupiah(s.order.totalAmount)}</div>
+                        {s.remainingAmount > 0 && (
+                          <div className="text-[11px] font-semibold text-[#B45309]">
+                            Sisa {formatRupiah(s.remainingAmount)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        {s.status === 'LUNAS' && <Badge color="emerald">Lunas</Badge>}
+                        {s.status === 'SEBAGIAN' && <Badge color="amber">Sebagian</Badge>}
+                        {s.status === 'BELUM_BAYAR' && <Badge color="rose">Belum Bayar</Badge>}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <ActionButtons
+                          onView={() => setViewSummary(s)}
+                          onEdit={() => openEditModal(s.order)}
+                          onDelete={() => setDeleteTarget(s.order)}
+                          extra={
+                            <>
+                              {(isShipped || s.order.deliveryStatus === 'READY_TO_SHIP') && (
+                                <button
+                                  onClick={() => setSjOrder(s.order)}
+                                  className="p-1.5 rounded-lg text-[#059669] hover:bg-[#ECFDF5] transition cursor-pointer"
+                                  title="Cetak Surat Jalan"
+                                >
+                                  <Truck className="w-4 h-4" />
+                                </button>
+                              )}
+                              <button
+                                onClick={() => onOpenInvoice(s)}
+                                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] transition cursor-pointer"
+                                title="Cetak Invoice"
+                              >
+                                <FileText className="w-4 h-4" />
+                              </button>
+                              {s.remainingAmount > 0 && (
+                                <button
+                                  onClick={() => onQuickPay(s)}
+                                  className="p-1.5 rounded-lg text-[#64748B] hover:text-[#059669] hover:bg-[#ECFDF5] transition cursor-pointer"
+                                  title="Bayar No. PR ini"
+                                >
+                                  <CreditCard className="w-4 h-4" />
+                                </button>
+                              )}
+                            </>
+                          }
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
 
-      {/* Modal Create / Edit Pesanan */}
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
         title={editingOrder ? `Edit Pesanan — ${editingOrder.noPr}` : 'Buat Pesanan Customer Baru'}
-        subtitle="Cari nama sayur atau buah di dropdown — satuan & harga otomatis mengikuti katalog."
+        subtitle="Pilih customer & barang — harga jual khusus customer otomatis terisi. Isi PIC pembeli pada tiap baris barang."
         size="2xl"
         footer={
           <>
             <button
               type="button"
               onClick={() => setFormOpen(false)}
-              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#ECE7DE] cursor-pointer"
+              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
             >
               Batal
             </button>
@@ -579,31 +965,31 @@ export function OrdersPage({
               type="submit"
               form="order-form"
               disabled={saving}
-              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] disabled:opacity-50 cursor-pointer"
+              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-50 cursor-pointer"
             >
-              {saving ? 'Menyimpan...' : editingOrder ? 'Simpan Perubahan' : 'Simpan Pesanan'}
+              {saving ? 'Menyimpan...' : editingOrder ? 'Simpan Perubahan' : 'Simpan Pesanan (Belum Kirim)'}
             </button>
           </>
         }
       >
         <form id="order-form" onSubmit={handleSave} className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#F9F7F3] p-4 rounded-2xl border border-[#E2DCD2]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#F8FAFC] p-4 rounded-2xl border border-[#E2E8F0]">
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 No. PO (Purchase Order) *
               </label>
               <input
                 required
                 value={noPo}
                 onChange={(e) => setNoPo(e.target.value)}
-                placeholder="Contoh: PO-HSP-2026-099"
-                className="w-full px-3 py-2 text-sm font-mono rounded-xl border border-[#DCD5C9] bg-white"
+                placeholder="Masukkan No. PO..."
+                className="w-full px-3 py-2 text-sm font-mono rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
             <div>
-              <label className="flex items-center justify-between text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
                 <span>No. PR (Acuan Pembayaran) *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E8F0EA] text-[#234B31] text-[9px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
                   AUTO
                 </span>
               </label>
@@ -611,12 +997,11 @@ export function OrdersPage({
                 required
                 value={noPr}
                 onChange={(e) => setNoPr(e.target.value)}
-                placeholder="Contoh: PR-202612-005"
                 className="w-full px-3 py-2 text-sm font-mono rounded-xl border font-semibold field-auto"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Tanggal Pesan *
               </label>
               <input
@@ -624,11 +1009,11 @@ export function OrdersPage({
                 required
                 value={orderDate}
                 onChange={(e) => setOrderDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9] bg-white"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Nama Pemesan / Customer *
               </label>
               <SearchableSelect
@@ -640,9 +1025,9 @@ export function OrdersPage({
               />
             </div>
             <div>
-              <label className="flex items-center justify-between text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
                 <span>Departemen (Sesuai Customer) *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E8F0EA] text-[#234B31] text-[9px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
                   AUTO
                 </span>
               </label>
@@ -659,8 +1044,8 @@ export function OrdersPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
-                PIC (Person In Charge) *
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
+                PIC Utama Pesanan *
               </label>
               <SearchableSelect
                 searchable={false}
@@ -671,202 +1056,215 @@ export function OrdersPage({
               />
             </div>
 
-            {/* Preview Nomor Invoice & Alamat Otomatis (Warna Pembeda Sage) */}
             <div className="sm:col-span-2 lg:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="px-3.5 py-2.5 rounded-xl border field-auto text-xs flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#2C553A] block">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#059669] block">
                     No. Invoice Otomatis (Format SYR)
                   </span>
-                  <span className="font-mono font-bold text-sm text-[#1B4229]">
+                  <span className="font-mono font-bold text-sm text-[#065F46]">
                     {previewInvoiceNumber}
                   </span>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#BFD7C6] text-[#234B31] text-[10px] font-bold">
+                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#A7F3D0] text-[#047857] text-[10px] font-bold">
                   AUTO
                 </span>
               </div>
               <div className="px-3.5 py-2.5 rounded-xl border field-auto text-xs flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#2C553A] block">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#059669] block">
                     Alamat Customer (Otomatis)
                   </span>
-                  <span className="font-medium text-[#1B4229] truncate block">
+                  <span className="font-medium text-[#065F46] truncate block">
                     {customerAddress || 'Belum ada alamat di Master Customer'}
                   </span>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#BFD7C6] text-[#234B31] text-[10px] font-bold shrink-0">
+                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#A7F3D0] text-[#047857] text-[10px] font-bold shrink-0">
                   AUTO
                 </span>
               </div>
             </div>
             <div className="sm:col-span-2 lg:col-span-3">
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Catatan Pengiriman (Opsional)
               </label>
               <input
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Misal: Kirim jam 06.00 pagi ke loading dock..."
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9] bg-white"
+                placeholder="Masukkan catatan pengiriman..."
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
           </div>
 
-          {/* Rincian Barang */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h4 className="text-sm font-bold text-[#181715]">
-                  Rincian Barang Dipesan (Sayur & Buah)
+                <h4 className="text-sm font-bold text-[#0F172A]">
+                  Rincian Barang Dipesan (dengan PIC Pembeli & Harga Per Customer)
                 </h4>
-                <p className="text-xs text-[#6C665E]">
-                  Klik dropdown nama barang untuk mencari cepat — satuan & harga otomatis terisi.
+                <p className="text-xs text-[#64748B]">
+                  Stok gudang belum dipotong saat simpan pesanan — stok otomatis dipotong ketika pesanan ditandai <strong>Terkirim (Surat Jalan)</strong>.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setLines((prev) => [...prev, makeBlankLine('Sayur')])}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#E8F0EA] text-[#234B31] border border-[#CBE0D1] hover:bg-[#dce9df] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0] hover:bg-[#D1FAE5] cursor-pointer"
                 >
-                  <Leaf className="w-3.5 h-3.5" /> + Tambah Sayur
+                  <Leaf className="w-3.5 h-3.5" /> + Sayur
                 </button>
                 <button
                   type="button"
                   onClick={() => setLines((prev) => [...prev, makeBlankLine('Buah')])}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#FBF0E6] text-[#9A4D1A] border border-[#F0D5BC] hover:bg-[#f6e3d0] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A] hover:bg-[#f6e3d0] cursor-pointer"
                 >
-                  <Apple className="w-3.5 h-3.5" /> + Tambah Buah
+                  <Apple className="w-3.5 h-3.5" /> + Buah
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLines((prev) => [...prev, makeBlankLine('Lainnya')])}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] hover:bg-[#e1e9f0] cursor-pointer"
+                >
+                  <Package className="w-3.5 h-3.5" /> + Lainnya
                 </button>
               </div>
             </div>
 
-            <div className="border border-[#E2DCD2] rounded-xl overflow-visible">
+            <div className="border border-[#E2E8F0] rounded-xl overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
-                    <th className="py-2.5 px-2.5 text-left w-28">Kategori</th>
-                    <th className="py-2.5 px-2.5 text-left min-w-[240px]">Nama Barang (Cari Cepat)</th>
-                    <th className="py-2.5 px-2.5 text-right w-24">Qty</th>
-                    <th className="py-2.5 px-2.5 text-left w-32">Satuan</th>
-                    <th className="py-2.5 px-2.5 text-right w-40">Harga Katalog</th>
-                    <th className="py-2.5 px-2.5 text-right w-36">Subtotal</th>
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
+                    <th className="py-2.5 px-2 text-left w-[108px]">Kategori</th>
+                    <th className="py-2.5 px-2 text-left min-w-[230px]">Nama Barang</th>
+                    <th className="py-2.5 px-2 text-left min-w-[185px]">PIC Pembeli</th>
+                    <th className="py-2.5 px-2 text-right w-[86px]">Qty</th>
+                    <th className="py-2.5 px-2 text-left w-[112px]">Satuan</th>
+                    <th className="py-2.5 px-2 text-right w-[142px]">Harga Jual</th>
+                    <th className="py-2.5 px-2 text-right w-[120px]">Subtotal</th>
                     <th className="py-2.5 px-2 w-10"></th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
-                  {lines.map((line, idx) => {
-                    const subtotal = (Number(line.qty) || 0) * (Number(line.catalogPrice) || 0);
-                    return (
-                      <tr key={line.id}>
-                        <td className="p-2">
-                          <SearchableSelect
-                            compact
-                            searchable={false}
-                            options={categoryOptions}
-                            value={line.category}
-                            onChange={(val) =>
-                              updateLine(idx, { category: val as ProductCategory })
-                            }
-                          />
-                        </td>
-                        <td className="p-2">
-                          <SearchableSelect
-                            compact
-                            options={productOptionsByCat[line.category]}
-                            value={line.productId}
-                            onChange={(val) => updateLine(idx, { productId: val })}
-                            placeholder={`Pilih ${line.category}...`}
-                            searchPlaceholder={`Ketik nama ${line.category.toLowerCase()}...`}
-                          />
-                        </td>
-                        <td className="p-2">
-                          <input
-                            type="number"
-                            min={0.1}
-                            step="any"
-                            value={line.qty}
-                            onChange={(e) =>
-                              updateLine(idx, { qty: parseFloat(e.target.value) || 0 })
-                            }
-                            className="w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border border-[#DCD5C9] bg-white tabular-nums font-semibold"
-                          />
-                        </td>
-                        <td className="p-2">
-                          <div className="flex items-center gap-1">
-                            {line.unitUnlocked ? (
-                              <SearchableSelect
-                                compact
-                                options={unitOptions}
-                                value={line.unit}
-                                onChange={(val) => updateLine(idx, { unit: val })}
-                                className="flex-1"
-                              />
-                            ) : (
-                              <div className="flex-1 px-2 py-1.5 text-xs font-bold rounded-xl border field-auto text-center">
-                                {line.unit}
-                              </div>
-                            )}
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {lines.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-8 px-4 text-center text-xs text-[#64748B]">
+                        Belum ada barang dipilih. Klik tombol{' '}
+                        <strong className="text-[#047857]">+ Sayur</strong>,{' '}
+                        <strong className="text-[#B45309]">+ Buah</strong>, atau{' '}
+                        <strong className="text-[#1D4ED8]">+ Lainnya</strong> di atas untuk menambah baris barang.
+                      </td>
+                    </tr>
+                  ) : (
+                    lines.map((line, idx) => {
+                      const subtotal = (Number(line.qty) || 0) * (Number(line.catalogPrice) || 0);
+                      return (
+                        <tr key={line.id}>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              searchable={false}
+                              options={categoryOptions}
+                              value={line.category}
+                              placeholder="Kategori..."
+                              onChange={(val) =>
+                                updateLine(idx, { category: val as ProductCategory })
+                              }
+                            />
+                          </td>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              disabled={!line.category}
+                              options={productOptionsByCat[line.category] || []}
+                              value={line.productId}
+                              onChange={(val) => updateLine(idx, { productId: val })}
+                              placeholder={
+                                line.category
+                                  ? `Pilih ${line.category}...`
+                                  : 'Pilih kategori dulu...'
+                              }
+                              searchPlaceholder="Ketik nama barang..."
+                            />
+                          </td>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              allowClear
+                              allowCustom
+                              searchable
+                              options={picFormOptions}
+                              value={line.buyerPic}
+                              onChange={(val) => updateLine(idx, { buyerPic: val })}
+                              placeholder="Pilih PIC..."
+                              searchPlaceholder="Cari atau ketik nama PIC..."
+                            />
+                          </td>
+                          <td className="p-2">
+                            <DecimalInput
+                              min={0}
+                              allowBlankZero
+                              placeholder="0"
+                              value={line.qty}
+                              onChange={(val) => updateLine(idx, { qty: val })}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border border-[#CBD5E1] bg-white tabular-nums font-semibold"
+                            />
+                          </td>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              autoFilled={Boolean(line.productId && line.unit && !line.unitUnlocked)}
+                              options={unitOptions}
+                              value={line.unit}
+                              placeholder="Satuan..."
+                              searchPlaceholder="Cari satuan..."
+                              onChange={(val) =>
+                                updateLine(idx, { unit: val, unitUnlocked: true })
+                              }
+                            />
+                          </td>
+                          <td className="p-2">
+                            <CurrencyInput
+                              compact
+                              allowBlankZero
+                              autoFilled={line.priceFromCustomer}
+                              value={line.catalogPrice}
+                              onChange={(val) =>
+                                updateLine(idx, { catalogPrice: val, priceFromCustomer: false })
+                              }
+                            />
+                          </td>
+                          <td className="p-2 text-right font-mono font-bold text-[#0F172A] tabular-nums whitespace-nowrap text-xs">
+                            {formatRupiah(subtotal)}
+                          </td>
+                          <td className="p-2 text-center">
                             <button
                               type="button"
-                              onClick={() =>
-                                updateLine(idx, { unitUnlocked: !line.unitUnlocked })
-                              }
-                              className="p-1.5 rounded-lg text-[#8A8379] hover:text-[#181715] hover:bg-[#ECE7DE] cursor-pointer"
-                              title={
-                                line.unitUnlocked
-                                  ? 'Kunci satuan katalog'
-                                  : 'Ubah satuan manual'
-                              }
+                              onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                              className="p-1.5 rounded-lg text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer"
                             >
-                              {line.unitUnlocked ? (
-                                <Unlock className="w-3.5 h-3.5 text-[#9A4D1A]" />
-                              ) : (
-                                <Lock className="w-3.5 h-3.5" />
-                              )}
+                              <Trash2 className="w-4 h-4" />
                             </button>
-                          </div>
-                        </td>
-                        <td className="p-2">
-                          <CurrencyInput
-                            compact
-                            autoFilled
-                            value={line.catalogPrice}
-                            onChange={(val) => updateLine(idx, { catalogPrice: val })}
-                          />
-                        </td>
-                        <td className="p-2 text-right font-mono font-bold text-[#181715] tabular-nums whitespace-nowrap text-xs">
-                          {formatRupiah(subtotal)}
-                        </td>
-                        <td className="p-2 text-center">
-                          <button
-                            type="button"
-                            disabled={lines.length <= 1}
-                            onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                            className="p-1.5 rounded-lg text-[#8A8379] hover:text-[#9E2A2B] hover:bg-[#FCECEC] disabled:opacity-30 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
 
-            {/* Total di Paling Bawah */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#181715] text-white rounded-2xl px-6 py-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#059669] text-white rounded-2xl px-6 py-4">
               <div>
-                <p className="text-[11px] uppercase tracking-wider text-[#A8A298]">
-                  Total Keseluruhan Pesanan (Harga Katalog × Qty)
+                <p className="text-[11px] uppercase tracking-wider text-[#94A3B8]">
+                  Total Keseluruhan Pesanan (Harga × Qty)
                 </p>
-                <p className="text-xs text-[#D4CEC3] mt-0.5">
-                  {lines.length} baris barang • PIC: {pic || '-'}
+                <p className="text-xs text-[#CBD5E1] mt-0.5">
+                  {lines.length} baris barang • Customer: {customerName || '-'}
                 </p>
               </div>
-              <p className="text-2xl font-mono font-bold tabular-nums text-[#A3D9B1]">
+              <p className="text-2xl font-mono font-bold tabular-nums text-[#6EE7B7]">
                 {formatRupiah(grandTotal)}
               </p>
             </div>
@@ -874,7 +1272,255 @@ export function OrdersPage({
         </form>
       </Modal>
 
-      {/* Modal View Detail */}
+      <Modal
+        open={!!fulfillOrder}
+        onClose={() => !fulfillSaving && setFulfillOrder(null)}
+        title={`Ceklis Kesiapan & Pengiriman — ${fulfillOrder?.noPr || ''}`}
+        subtitle={
+          fulfillOrder
+            ? `${fulfillOrder.customerName} (${fulfillOrder.department}) • Ceklis barang yang sudah siap dikirim.`
+            : ''
+        }
+        size="xl"
+        footer={
+          fulfillOrder && (
+            <div className="flex flex-wrap items-center justify-between w-full gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {fulfillOrder.deliveryStatus !== 'SHIPPED' && (
+                  <button
+                    type="button"
+                    disabled={fulfillSaving}
+                    onClick={handleSaveChecklistOnly}
+                    className="px-3.5 py-2 text-xs font-semibold rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
+                  >
+                    Simpan Ceklis
+                  </button>
+                )}
+                {fulfillOrder.deliveryStatus !== 'SHIPPED' &&
+                  unreadyItems.length > 0 &&
+                  readyItemsCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={fulfillSaving}
+                      onClick={handleSplitUnreadyToNextKloter}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A] hover:bg-[#f6e3d0] cursor-pointer"
+                    >
+                      <Split className="w-3.5 h-3.5" /> Pindah {unreadyItems.length} Item Belum Ready ke Kloter Berikutnya
+                    </button>
+                  )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {(allReadyToShip || fulfillOrder.deliveryStatus === 'SHIPPED') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target: SalesOrder = {
+                        ...fulfillOrder,
+                        items: fulfillItems,
+                        deliveryDate: shipDate,
+                      };
+                      setSjOrder(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-[#059669] text-[#059669] bg-[#ECFDF5] hover:bg-[#D1FAE5] cursor-pointer"
+                  >
+                    <Truck className="w-3.5 h-3.5" /> Cetak Surat Jalan
+                  </button>
+                )}
+                {fulfillOrder.deliveryStatus !== 'SHIPPED' && allReadyToShip && (
+                  <button
+                    type="button"
+                    disabled={fulfillSaving}
+                    onClick={handleMarkShipped}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />{' '}
+                    {fulfillSaving ? 'Memproses...' : 'Tandai Terkirim & Potong Stok'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFulfillOrder(null)}
+                  className="px-3.5 py-2 text-xs font-medium rounded-xl border border-[#CBD5E1] text-[#334155] cursor-pointer"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {fulfillOrder && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-[#F8FAFC] p-4 rounded-xl border border-[#E2E8F0]">
+              <div>
+                <p className="text-[11px] font-semibold text-[#64748B]">Status Pengiriman</p>
+                <div className="mt-1">
+                  {fulfillOrder.deliveryStatus === 'SHIPPED' ? (
+                    <Badge color="emerald">TERKIRIM — Stok Sudah Dipotong</Badge>
+                  ) : allReadyToShip ? (
+                    <Badge color="blue">SEMUA READY — Siap Cetak SJ & Kirim</Badge>
+                  ) : (
+                    <Badge color="amber">
+                      {readyItemsCount}/{fulfillItems.length} Barang Ready
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#64748B] mb-1">
+                  Tanggal Kirim (Tanggal Potong Stok) *
+                </label>
+                <input
+                  type="date"
+                  disabled={fulfillOrder.deliveryStatus === 'SHIPPED'}
+                  value={shipDate}
+                  onChange={(e) => setShipDate(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs rounded-xl border border-[#CBD5E1] bg-white disabled:bg-[#F8FAFC]"
+                />
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold text-[#64748B]">No. Surat Jalan Otomatis</p>
+                <p className="font-mono font-bold text-xs text-[#0F172A] mt-1.5">
+                  {fulfillOrder.suratJalanNumber ||
+                    generateSuratJalanNumber(
+                      fulfillOrder.customerName,
+                      fulfillOrder.invoiceSeq || 1,
+                      shipDate
+                    )}
+                </p>
+              </div>
+            </div>
+
+            {fulfillOrder.deliveryStatus !== 'SHIPPED' && (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <p className="text-[#64748B]">
+                  Ceklis barang yang sudah siap dikirim. Jika ada barang belum siap/kurang, klik{' '}
+                  <strong>Pindah ke Kloter Berikutnya</strong> agar barang yang ready bisa langsung dikirim pakai Surat Jalan.
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFulfillItems((prev) =>
+                      prev.map((it) => ({ ...it, fulfillmentStatus: 'READY' }))
+                    )
+                  }
+                  className="px-3 py-1 rounded-lg bg-[#ECFDF5] text-[#047857] font-semibold shrink-0 cursor-pointer"
+                >
+                  Ceklis Semua Ready
+                </button>
+              </div>
+            )}
+
+            <div className="border border-[#E2E8F0] rounded-xl overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
+                    <th className="py-2.5 px-3 text-center w-16">Ready</th>
+                    <th className="py-2.5 px-3 text-left">Barang</th>
+                    <th className="py-2.5 px-3 text-left">PIC Pembeli</th>
+                    <th className="py-2.5 px-3 text-right">Qty Pesan</th>
+                    <th className="py-2.5 px-3 text-right">Stok Gudang</th>
+                    <th className="py-2.5 px-3 text-center">Status / Alert</th>
+                    {fulfillOrder.deliveryStatus !== 'SHIPPED' && (
+                      <th className="py-2.5 px-3 text-center">Cancel</th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {fulfillItems.map((item) => {
+                    const avail = inventoryByProduct.get(item.productId)?.currentQty || 0;
+                    const isShort =
+                      fulfillOrder.deliveryStatus !== 'SHIPPED' && avail < item.qty;
+                    const isReady = item.fulfillmentStatus === 'READY';
+                    const isCanceled = item.fulfillmentStatus === 'CANCELED';
+                    return (
+                      <tr
+                        key={item.id}
+                        className={isCanceled ? 'bg-[#FEF2F2]/40 opacity-75' : ''}
+                      >
+                        <td className="py-2.5 px-3 text-center">
+                          <button
+                            type="button"
+                            disabled={fulfillOrder.deliveryStatus === 'SHIPPED'}
+                            onClick={() =>
+                              toggleFulfillItem(item.id, isReady ? 'PENDING' : 'READY')
+                            }
+                            className="cursor-pointer disabled:opacity-50"
+                          >
+                            {isReady ? (
+                              <CheckSquare className="w-5 h-5 text-[#059669] mx-auto" />
+                            ) : (
+                              <Square className="w-5 h-5 text-[#94A3B8] mx-auto" />
+                            )}
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <p
+                            className={`font-semibold ${
+                              isCanceled ? 'line-through text-[#DC2626]' : 'text-[#0F172A]'
+                            }`}
+                          >
+                            {item.productName}
+                          </p>
+                          <p className="text-[11px] text-[#94A3B8]">{item.category}</p>
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-[#334155]">
+                          {item.buyerPic || fulfillOrder.pic}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums">
+                          {formatNumber(item.qty)} {item.unit}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-xs">
+                          <span className={isShort ? 'text-[#DC2626] font-bold' : 'text-[#059669]'}>
+                            {formatNumber(avail)} {item.unit}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          {isCanceled ? (
+                            <Badge color="rose">Cancel / Kloter Berikutnya</Badge>
+                          ) : isReady ? (
+                            <Badge color="emerald">Ready</Badge>
+                          ) : isShort ? (
+                            <Badge color="rose">
+                              Kurang {formatNumber(item.qty - avail)} {item.unit}
+                            </Badge>
+                          ) : (
+                            <Badge color="amber">Belum Diceklis</Badge>
+                          )}
+                        </td>
+                        {fulfillOrder.deliveryStatus !== 'SHIPPED' && (
+                          <td className="py-2.5 px-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                toggleFulfillItem(item.id, isCanceled ? 'PENDING' : 'CANCELED')
+                              }
+                              className={`p-1.5 rounded-lg cursor-pointer ${
+                                isCanceled
+                                  ? 'bg-[#FEF2F2] text-[#DC2626]'
+                                  : 'text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2]'
+                              }`}
+                              title={
+                                isCanceled
+                                  ? 'Batalkan cancel'
+                                  : 'Cancel / tandai tidak terpenuhi (pindah kloter)'
+                              }
+                            >
+                              <XCircle className="w-4 h-4" />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <Modal
         open={!!viewSummary}
         onClose={() => setViewSummary(null)}
@@ -886,11 +1532,21 @@ export function OrdersPage({
             <>
               <button
                 onClick={() => {
+                  const ord = viewSummary.order;
+                  setViewSummary(null);
+                  openFulfillModal(ord);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl border border-[#059669] bg-[#ECFDF5] text-[#047857] hover:bg-[#D1FAE5] cursor-pointer"
+              >
+                <Truck className="w-4 h-4" /> Ceklis & Surat Jalan
+              </button>
+              <button
+                onClick={() => {
                   const s = viewSummary;
                   setViewSummary(null);
                   onOpenInvoice(s);
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl border border-[#DCD5C9] bg-[#F9F7F3] text-[#181715] hover:bg-[#ECE7DE] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
               >
                 <FileText className="w-4 h-4" /> Buka Invoice
               </button>
@@ -901,14 +1557,14 @@ export function OrdersPage({
                     setViewSummary(null);
                     onQuickPay(s);
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#2C553A] text-white hover:bg-[#21422C] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
                 >
                   <CreditCard className="w-4 h-4" /> Input Pembayaran
                 </button>
               )}
               <button
                 onClick={() => setViewSummary(null)}
-                className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] cursor-pointer"
+                className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] cursor-pointer"
               >
                 Tutup
               </button>
@@ -919,50 +1575,74 @@ export function OrdersPage({
         {viewSummary && (
           <div className="space-y-5">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Tanggal Pesan</p>
-                <p className="font-bold text-[#181715] mt-0.5">
+              <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Tanggal Pesan / Kirim</p>
+                <p className="font-bold text-[#0F172A] mt-0.5">
                   {formatDateID(viewSummary.order.orderDate)}
+                  {viewSummary.order.deliveryDate
+                    ? ` → ${formatDateID(viewSummary.order.deliveryDate)}`
+                    : ' (Belum Kirim)'}
                 </p>
               </div>
-              <div className="bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Departemen</p>
-                <p className="font-bold text-[#181715] mt-0.5">{viewSummary.order.department}</p>
+              <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Departemen</p>
+                <p className="font-bold text-[#0F172A] mt-0.5">{viewSummary.order.department}</p>
               </div>
-              <div className="bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">PIC Penanggung Jawab</p>
-                <p className="font-bold text-[#181715] mt-0.5">{viewSummary.order.pic}</p>
+              <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">PIC Penanggung Jawab</p>
+                <p className="font-bold text-[#0F172A] mt-0.5">{viewSummary.order.pic}</p>
               </div>
-              <div className="bg-[#E8F0EA] p-3 rounded-xl border border-[#CBE0D1]">
-                <p className="text-[#234B31]">Margin Kotor (FIFO)</p>
-                <p className="font-mono font-bold text-[#234B31] mt-0.5 tabular-nums">
-                  {formatRupiah(viewSummary.grossProfit)}
-                </p>
-              </div>
+              {canViewFinance ? (
+                <div className="bg-[#ECFDF5] p-3 rounded-xl border border-[#A7F3D0]">
+                  <p className="text-[#047857]">Margin Kotor (FIFO)</p>
+                  <p className="font-mono font-bold text-[#047857] mt-0.5 tabular-nums">
+                    {formatRupiah(viewSummary.grossProfit)}
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                  <p className="text-[#64748B]">No. Surat Jalan</p>
+                  <p className="font-mono font-bold text-[#0F172A] mt-0.5">
+                    {viewSummary.order.suratJalanNumber || '-'}
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="border border-[#E2DCD2] rounded-xl overflow-hidden">
+            <div className="border border-[#E2E8F0] rounded-xl overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-2.5 px-3 text-left">Barang</th>
                     <th className="py-2.5 px-3 text-left">Kategori</th>
+                    <th className="py-2.5 px-3 text-left">PIC Pembeli</th>
                     <th className="py-2.5 px-3 text-right">Qty</th>
                     <th className="py-2.5 px-3 text-center">Satuan</th>
-                    <th className="py-2.5 px-3 text-right">Harga Katalog</th>
+                    <th className="py-2.5 px-3 text-right">Harga</th>
                     <th className="py-2.5 px-3 text-right">Subtotal</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
+                <tbody className="divide-y divide-[#F1F5F9]">
                   {viewSummary.order.items.map((item) => (
                     <tr key={item.id}>
-                      <td className="py-2.5 px-3 font-semibold text-[#181715]">
+                      <td className="py-2.5 px-3 font-semibold text-[#0F172A]">
                         {item.productName}
                       </td>
                       <td className="py-2.5 px-3">
-                        <Badge color={item.category === 'Sayur' ? 'emerald' : 'orange'}>
+                        <Badge
+                          color={
+                            item.category === 'Sayur'
+                              ? 'emerald'
+                              : item.category === 'Buah'
+                                ? 'orange'
+                                : 'blue'
+                          }
+                        >
                           {item.category}
                         </Badge>
+                      </td>
+                      <td className="py-2.5 px-3 text-xs font-semibold text-[#334155]">
+                        {item.buyerPic || viewSummary.order.pic}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                         {formatNumber(item.qty)}
@@ -981,34 +1661,46 @@ export function OrdersPage({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="p-3.5 rounded-xl bg-[#181715] text-white">
-                <p className="text-xs text-[#A8A298]">Total Tagihan</p>
+              <div className="p-3.5 rounded-xl bg-[#059669] text-white">
+                <p className="text-xs text-[#94A3B8]">Total Tagihan</p>
                 <p className="text-lg font-mono font-bold tabular-nums mt-0.5">
                   {formatRupiah(viewSummary.order.totalAmount)}
                 </p>
               </div>
-              <div className="p-3.5 rounded-xl bg-[#E8F0EA] border border-[#CBE0D1]">
-                <p className="text-xs text-[#234B31]">Sudah Dibayar</p>
-                <p className="text-lg font-mono font-bold text-[#234B31] tabular-nums mt-0.5">
+              <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0]">
+                <p className="text-xs text-[#047857]">Sudah Dibayar</p>
+                <p className="text-lg font-mono font-bold text-[#047857] tabular-nums mt-0.5">
                   {formatRupiah(viewSummary.paidAmount)}
                 </p>
               </div>
-              <div className="p-3.5 rounded-xl bg-[#FBF0E6] border border-[#F0D5BC]">
-                <p className="text-xs text-[#9A4D1A]">Sisa Tagihan</p>
-                <p className="text-lg font-mono font-bold text-[#9A4D1A] tabular-nums mt-0.5">
+              <div className="p-3.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A]">
+                <p className="text-xs text-[#B45309]">Sisa Tagihan</p>
+                <p className="text-lg font-mono font-bold text-[#B45309] tabular-nums mt-0.5">
                   {formatRupiah(viewSummary.remainingAmount)}
                 </p>
               </div>
             </div>
 
             {viewSummary.order.notes && (
-              <p className="text-xs text-[#47423B] bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
+              <p className="text-xs text-[#334155] bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
                 <strong>Catatan:</strong> {viewSummary.order.notes}
               </p>
             )}
           </div>
         )}
       </Modal>
+
+      <SuratJalanModal
+        open={!!sjOrder}
+        onClose={() => setSjOrder(null)}
+        order={sjOrder}
+        profile={db.profile}
+        customerAddress={
+          sjOrder
+            ? db.customers.find((c) => c.name === sjOrder.customerName)?.address
+            : undefined
+        }
+      />
 
       <ConfirmDialog
         open={!!deleteTarget}

@@ -75,7 +75,6 @@ export async function checkSupabaseHealth(): Promise<SupabaseHealthStatus> {
     }
 
     try {
-      // Lightweight probe to check if atomic RPC functions from transactions_and_audit.sql exist
       const { error: rpcErr } = await client.rpc('tx_health_ping');
       txRpcReady = !rpcErr;
     } catch {

@@ -1,9 +1,5 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
-/**
- * Input Rupiah otomatis memformat ribuan dengan titik (contoh: ketik 12000 -> langsung 12.000)
- * Mendukung warna pembeda autoFilled (soft sage) saat nilai sudah terisi otomatis dari katalog/sistem.
- */
 export function CurrencyInput({
   value,
   onChange,
@@ -15,6 +11,7 @@ export function CurrencyInput({
   error = false,
   compact = false,
   autoFilled = false,
+  allowBlankZero = false,
 }: {
   value: number;
   onChange: (val: number) => void;
@@ -26,55 +23,110 @@ export function CurrencyInput({
   error?: boolean;
   compact?: boolean;
   autoFilled?: boolean;
+  allowBlankZero?: boolean;
 }) {
-  const formatted =
-    value === 0 ? '0' : Number.isFinite(value) ? Math.round(value).toLocaleString('id-ID') : '';
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState<string>(() =>
+    Number.isFinite(value) && value !== 0 ? Math.round(value).toLocaleString('id-ID') : ''
+  );
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(
+        Number.isFinite(value) && value !== 0 ? Math.round(value).toLocaleString('id-ID') : ''
+      );
+    } else {
+      const currentNum = parseInt(draft.replace(/[^\d]/g, ''), 10) || 0;
+      const incoming = Number.isFinite(value) ? Math.round(value) : 0;
+      if (currentNum !== incoming) {
+        setDraft(incoming === 0 ? '' : incoming.toLocaleString('id-ID'));
+      }
+    }
+  }, [value, focused]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const raw = e.target.value.replace(/[^\d]/g, '');
-    if (raw === '') {
+    const el = e.target;
+    const rawText = el.value;
+    const caretPos = el.selectionStart ?? rawText.length;
+    const digitsBeforeCaret = rawText.slice(0, caretPos).replace(/[^\d]/g, '').length;
+
+    const digitsOnly = rawText.replace(/[^\d]/g, '');
+    if (digitsOnly === '') {
+      setDraft('');
       onChange(0);
       return;
     }
-    const parsed = parseInt(raw, 10);
+
+    const parsed = parseInt(digitsOnly, 10);
     if (Number.isNaN(parsed)) {
+      setDraft('');
       onChange(0);
       return;
     }
+
+    const formatted = parsed.toLocaleString('id-ID');
+    setDraft(formatted);
     onChange(parsed);
+
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target || document.activeElement !== target) return;
+      let seenDigits = 0;
+      let newPos = formatted.length;
+      for (let i = 0; i < formatted.length; i++) {
+        if (/\d/.test(formatted[i])) seenDigits++;
+        if (seenDigits >= digitsBeforeCaret) {
+          newPos = i + 1;
+          break;
+        }
+      }
+      if (digitsBeforeCaret === 0) newPos = 0;
+      target.setSelectionRange(newPos, newPos);
+    });
   };
 
   return (
     <div
       className={`relative flex items-center rounded-xl border transition-colors ${
         error
-          ? 'bg-white border-[#9E2A2B] ring-2 ring-[#9E2A2B]/15'
+          ? 'bg-white border-[#DC2626] ring-2 ring-[#DC2626]/15'
           : autoFilled
-            ? 'bg-[#EEF5F0] border-[#BFD7C6] focus-within:bg-white focus-within:border-[#181715] focus-within:ring-2 focus-within:ring-[#181715]/10'
-            : 'bg-white border-[#DCD5C9] focus-within:border-[#181715] focus-within:ring-2 focus-within:ring-[#181715]/10'
-      } ${disabled ? 'bg-[#F5F2EC] opacity-60' : ''} ${className}`}
+            ? 'bg-[#ECFDF5] border-[#A7F3D0] focus-within:bg-white focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#10B981]/10'
+            : 'bg-white border-[#CBD5E1] focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#10B981]/10'
+      } ${disabled ? 'bg-[#F8FAFC] opacity-60' : ''} ${className}`}
     >
       <span
         className={`select-none font-mono font-semibold border-r ${
           autoFilled
-            ? 'text-[#2C553A] border-[#D2E4D7]'
-            : 'text-[#6C665E] border-[#ECE7DE]'
+            ? 'text-[#059669] border-[#D2E4D7]'
+            : 'text-[#64748B] border-[#F1F5F9]'
         } ${compact ? 'px-2 text-xs' : 'px-3 text-xs'}`}
       >
         Rp
       </span>
       <input
+        ref={inputRef}
         type="text"
         inputMode="numeric"
         required={required}
         disabled={disabled}
-        value={formatted}
+        value={focused ? draft : draft || (allowBlankZero ? '' : '0')}
         onChange={handleChange}
-        onFocus={(e) => e.target.select()}
+        onFocus={() => {
+          setFocused(true);
+          if (value === 0) setDraft('');
+        }}
+        onBlur={() => {
+          setFocused(false);
+          setDraft(
+            Number.isFinite(value) && value !== 0 ? Math.round(value).toLocaleString('id-ID') : ''
+          );
+        }}
         placeholder={placeholder}
         aria-valuemax={max}
         className={`w-full bg-transparent text-right font-mono font-semibold tabular-nums focus:outline-none ${
-          autoFilled ? 'text-[#1B4229]' : 'text-[#181715]'
+          autoFilled ? 'text-[#065F46]' : 'text-[#0F172A]'
         } ${compact ? 'px-2 py-1.5 text-xs' : 'px-3 py-2 text-sm'}`}
       />
     </div>

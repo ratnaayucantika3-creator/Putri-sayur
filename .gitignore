@@ -4,6 +4,8 @@ dist/
 .env.local
 data/database.json
 data/database.json.tmp
+data/customer-prices.json
+data/order-v3-meta.json
 data/uploads/
 data/transactions/
 data/backups/

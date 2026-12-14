@@ -1,30 +1,15 @@
--- ============================================================================
--- SEGARLEDGER ERP — ATOMIC TRANSACTIONS (ACID), ROLLBACK LEDGER & OPTIMASI SQL
--- ============================================================================
--- Jalankan 1x di Supabase Dashboard -> SQL Editor -> New Query -> Run.
--- Script ini sekaligus:
--- 1. Memberikan GRANT penuh ke service_role & authenticated (mengatasi 42501)
--- 2. Menambahkan index performa query
--- 3. Membuat tabel db_transaction_logs untuk audit & rollback
--- 4. Membuat RPC PostgreSQL transaksional (ACID) untuk Order, Purchase, Opname,
---    Delete + Snapshot, dan Restore / Rollback dalam 1 round-trip database!
--- ============================================================================
-
--- 1. GRANT PERMISSIONS
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role, authenticated;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role, authenticated;
 
--- 2. OPTIMASI INDEX QUERY
 CREATE INDEX IF NOT EXISTS sales_orders_invoice_seq_desc_idx ON public.sales_orders (invoice_seq DESC);
 CREATE INDEX IF NOT EXISTS customer_payments_no_pr_idx ON public.customer_payments (no_pr);
 CREATE INDEX IF NOT EXISTS supplier_payments_invoice_idx ON public.supplier_payments (invoice_number);
 CREATE INDEX IF NOT EXISTS store_expenses_group_date_idx ON public.store_expenses (expense_group, expense_date DESC);
 CREATE INDEX IF NOT EXISTS stock_purchases_credit_idx ON public.stock_purchases (is_credit, due_date);
 
--- 3. TABEL AUDIT TRANSAKSI & ROLLBACK
 CREATE TABLE IF NOT EXISTS public.db_transaction_logs (
   tx_id           UUID PRIMARY KEY,
   action          TEXT NOT NULL CHECK (action IN ('CREATE', 'UPDATE', 'DELETE', 'PROFILE_UPDATE', 'RESET', 'ROLLBACK')),
@@ -55,7 +40,6 @@ CREATE POLICY "allow_authenticated_all" ON public.db_transaction_logs
 
 GRANT ALL PRIVILEGES ON TABLE public.db_transaction_logs TO service_role, authenticated;
 
--- 4. HEALTH PING RPC (deteksi otomatis apakah fungsi ACID RPC sudah terpasang)
 CREATE OR REPLACE FUNCTION public.tx_health_ping()
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -65,7 +49,6 @@ AS $$
   SELECT TRUE;
 $$;
 
--- 5. ATOMIC UPSERT SALES ORDER + ITEMS + SYNC PAYMENTS (1 SQL TRANSACTION)
 CREATE OR REPLACE FUNCTION public.tx_upsert_sales_order(
   p_order JSONB,
   p_items JSONB DEFAULT '[]'::JSONB,
@@ -156,7 +139,6 @@ BEGIN
 END;
 $$;
 
--- 6. ATOMIC UPSERT STOCK PURCHASE + ITEMS + SYNC SUPPLIER PAYMENTS (1 SQL TRANSACTION)
 CREATE OR REPLACE FUNCTION public.tx_upsert_stock_purchase(
   p_purchase JSONB,
   p_items JSONB DEFAULT '[]'::JSONB,
@@ -244,7 +226,6 @@ BEGIN
 END;
 $$;
 
--- 7. ATOMIC UPSERT STOCK OPNAME + ITEMS (1 SQL TRANSACTION)
 CREATE OR REPLACE FUNCTION public.tx_upsert_stock_opname(
   p_opname JSONB,
   p_items JSONB DEFAULT '[]'::JSONB,
@@ -306,7 +287,6 @@ BEGIN
 END;
 $$;
 
--- 8. ATOMIC DELETE + FULL CASCADE SNAPSHOT (UNTUK ROLLBACK ANTI SALAH HAPUS)
 CREATE OR REPLACE FUNCTION public.tx_delete_with_snapshot(
   p_collection TEXT,
   p_id UUID
@@ -350,7 +330,6 @@ BEGIN
     RETURN jsonb_build_object('record', v_record, 'items', v_items);
 
   ELSE
-    -- Simple tables
     CASE p_collection
       WHEN 'units' THEN
         SELECT to_jsonb(t) INTO v_record FROM public.units t WHERE t.id = p_id;

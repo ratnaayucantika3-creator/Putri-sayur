@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { Badge, Modal, SearchInput, SectionHeader, StatCard } from '../components/ui';
 import { SearchableSelect } from '../components/SearchableSelect';
-import type { ProductInventorySummary } from '../../shared/types';
+import { PRODUCT_CATEGORY_PRESETS, type ProductInventorySummary } from '../../shared/types';
 import { formatDateID, formatNumber, formatRupiah } from '../../shared/formatters';
 
 export function InventoryPage({
@@ -23,9 +23,18 @@ export function InventoryPage({
   onNavigate: (tab: string) => void;
 }) {
   const [search, setSearch] = useState('');
-  const [filterCat, setFilterCat] = useState<'ALL' | 'Sayur' | 'Buah'>('ALL');
+  const [filterCat, setFilterCat] = useState<string>('ALL');
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'IN_STOCK' | 'LOW' | 'SAFE'>('ALL');
   const [selectedItem, setSelectedItem] = useState<ProductInventorySummary | null>(null);
+
+  const categoryOptions = useMemo(() => {
+    const set = new Set<string>(PRODUCT_CATEGORY_PRESETS);
+    inventoryList.forEach((i) => i.product.category && set.add(i.product.category));
+    return [
+      { value: 'ALL', label: 'Semua Kategori' },
+      ...Array.from(set).map((c) => ({ value: c, label: c })),
+    ];
+  }, [inventoryList]);
 
   const lowCount = inventoryList.filter(
     (i) => i.status === 'MENIPIS' || i.status === 'HABIS' || i.status === 'MINUS'
@@ -65,13 +74,13 @@ export function InventoryPage({
           <>
             <button
               onClick={() => onNavigate('purchases')}
-              className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] cursor-pointer"
+              className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
             >
               + Belanja Restock
             </button>
             <button
               onClick={() => onNavigate('opname')}
-              className="px-4 py-2 text-sm font-semibold rounded-xl border border-[#DCD5C9] bg-white text-[#181715] hover:bg-[#F5F2EC] cursor-pointer"
+              className="px-4 py-2 text-sm font-semibold rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
             >
               Stok Opname
             </button>
@@ -79,7 +88,6 @@ export function InventoryPage({
         }
       />
 
-      {/* KPI Strip — Bahasa Gudang Sehari-hari */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <StatCard
           label="Total Nilai Stok Gudang (FIFO)"
@@ -111,8 +119,7 @@ export function InventoryPage({
         />
       </div>
 
-      {/* Filter Bar */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 flex flex-wrap items-center gap-3">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 flex flex-wrap items-center gap-3">
         <SearchInput
           value={search}
           onChange={setSearch}
@@ -121,13 +128,9 @@ export function InventoryPage({
         />
         <SearchableSelect
           searchable={false}
-          options={[
-            { value: 'ALL', label: 'Semua Kategori' },
-            { value: 'Sayur', label: 'Sayur' },
-            { value: 'Buah', label: 'Buah' },
-          ]}
+          options={categoryOptions}
           value={filterCat}
-          onChange={(val) => setFilterCat(val as 'ALL' | 'Sayur' | 'Buah')}
+          onChange={setFilterCat}
           className="w-44"
         />
         <SearchableSelect
@@ -144,12 +147,11 @@ export function InventoryPage({
         />
       </div>
 
-      {/* Inventory Table */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
         <div className="overflow-x-auto max-h-[68vh] overflow-y-auto">
           <table className="w-full text-sm">
             <thead className="sticky top-0 z-10">
-              <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+              <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                 <th className="py-3 px-4 text-left">Barang</th>
                 <th className="py-3 px-4 text-left">Kategori</th>
                 <th className="py-3 px-4 text-right">Barang Masuk</th>
@@ -161,25 +163,25 @@ export function InventoryPage({
                 <th className="py-3 px-4 text-center">Kartu Stok</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#ECE7DE]">
+            <tbody className="divide-y divide-[#F1F5F9]">
               {filtered.map((item) => (
-                <tr key={item.product.id} className="hover:bg-[#FAF8F4]">
+                <tr key={item.product.id} className="hover:bg-[#F8FAFC]">
                   <td className="py-2.5 px-4">
                     <div className="flex items-center gap-2.5">
                       {item.product.imageUrl ? (
                         <img
                           src={item.product.imageUrl}
                           alt=""
-                          className="w-9 h-9 rounded-lg object-cover border border-[#E2DCD2] shrink-0"
+                          className="w-9 h-9 rounded-lg object-cover border border-[#E2E8F0] shrink-0"
                         />
                       ) : (
-                        <div className="w-9 h-9 rounded-lg bg-[#F3EFE8] border border-[#E2DCD2] flex items-center justify-center text-[#9A9489] shrink-0">
+                        <div className="w-9 h-9 rounded-lg bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center text-[#94A3B8] shrink-0">
                           <ImageIcon className="w-4 h-4" />
                         </div>
                       )}
                       <div>
-                        <p className="font-semibold text-[#181715]">{item.product.name}</p>
-                        <p className="text-xs text-[#6C665E]">
+                        <p className="font-semibold text-[#0F172A]">{item.product.name}</p>
+                        <p className="text-xs text-[#64748B]">
                           <span className="font-mono">{item.product.code}</span> • Min:{' '}
                           {item.product.minStock} {item.product.unit}
                         </p>
@@ -191,18 +193,18 @@ export function InventoryPage({
                       {item.product.category}
                     </Badge>
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#2C553A] font-medium whitespace-nowrap">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#059669] font-medium whitespace-nowrap">
                     +{formatNumber(item.totalInQty)} {item.product.unit}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#9E2A2B] font-medium whitespace-nowrap">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#DC2626] font-medium whitespace-nowrap">
                     -{formatNumber(item.totalOutQty)} {item.product.unit}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#6C665E]">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#64748B]">
                     {item.opnameNetQty === 0
                       ? '-'
                       : `${item.opnameNetQty > 0 ? '+' : ''}${formatNumber(item.opnameNetQty)}`}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-[#181715] whitespace-nowrap">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-[#0F172A] whitespace-nowrap">
                     {formatNumber(item.currentQty)} {item.product.unit}
                   </td>
                   <td className="py-2.5 px-4 text-center">
@@ -211,13 +213,13 @@ export function InventoryPage({
                     {item.status === 'HABIS' && <Badge color="rose">Kosong</Badge>}
                     {item.status === 'MINUS' && <Badge color="rose">Stok Minus!</Badge>}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-[#181715] whitespace-nowrap">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-[#0F172A] whitespace-nowrap">
                     {formatRupiah(item.fifoValue)}
                   </td>
                   <td className="py-2.5 px-4 text-center">
                     <button
                       onClick={() => setSelectedItem(item)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg text-[#181715] bg-[#F3EFE8] hover:bg-[#E8F0EA] hover:text-[#234B31] transition cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg text-[#0F172A] bg-[#F1F5F9] hover:bg-[#ECFDF5] hover:text-[#047857] transition cursor-pointer"
                       title="Lihat Batch FIFO & Kartu Stok"
                     >
                       <Eye className="w-3.5 h-3.5" /> Detail
@@ -230,7 +232,6 @@ export function InventoryPage({
         </div>
       </div>
 
-      {/* Modal Detail Batch FIFO & Kartu Stok */}
       <Modal
         open={!!selectedItem}
         onClose={() => setSelectedItem(null)}
@@ -245,46 +246,46 @@ export function InventoryPage({
         {selectedItem && (
           <div className="space-y-6">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="bg-[#F9F7F3] p-3.5 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Sisa Stok Gudang</p>
-                <p className="text-lg font-mono font-bold text-[#181715] mt-0.5 tabular-nums">
+              <div className="bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Sisa Stok Gudang</p>
+                <p className="text-lg font-mono font-bold text-[#0F172A] mt-0.5 tabular-nums">
                   {formatNumber(selectedItem.currentQty)} {selectedItem.product.unit}
                 </p>
               </div>
-              <div className="bg-[#E8F0EA] p-3.5 rounded-xl border border-[#CBE0D1]">
-                <p className="text-[#234B31]">Nilai Stok Gudang (FIFO)</p>
-                <p className="text-lg font-mono font-bold text-[#234B31] mt-0.5 tabular-nums">
+              <div className="bg-[#ECFDF5] p-3.5 rounded-xl border border-[#A7F3D0]">
+                <p className="text-[#047857]">Nilai Stok Gudang (FIFO)</p>
+                <p className="text-lg font-mono font-bold text-[#047857] mt-0.5 tabular-nums">
                   {formatRupiah(selectedItem.fifoValue)}
                 </p>
               </div>
-              <div className="bg-[#F9F7F3] p-3.5 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Total Masuk / Keluar</p>
-                <p className="text-sm font-mono font-bold text-[#181715] mt-1 tabular-nums">
+              <div className="bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Total Masuk / Keluar</p>
+                <p className="text-sm font-mono font-bold text-[#0F172A] mt-1 tabular-nums">
                   +{formatNumber(selectedItem.totalInQty)} / -{formatNumber(selectedItem.totalOutQty)}
                 </p>
               </div>
-              <div className="bg-[#F9F7F3] p-3.5 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Harga Jual Katalog</p>
-                <p className="text-sm font-mono font-bold text-[#2C553A] mt-1 tabular-nums">
+              <div className="bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Harga Jual Katalog</p>
+                <p className="text-sm font-mono font-bold text-[#059669] mt-1 tabular-nums">
                   {formatRupiah(selectedItem.product.catalogPrice)} / {selectedItem.product.unit}
                 </p>
               </div>
             </div>
 
             <div>
-              <h4 className="text-sm font-bold text-[#181715] flex items-center gap-1.5 mb-2">
-                <Layers className="w-4 h-4 text-[#2C553A]" />
+              <h4 className="text-sm font-bold text-[#0F172A] flex items-center gap-1.5 mb-2">
+                <Layers className="w-4 h-4 text-[#059669]" />
                 Sisa Batch Masuk (FIFO) di Gudang
               </h4>
               {selectedItem.layers.length === 0 ? (
-                <p className="text-xs text-[#6C665E] bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
+                <p className="text-xs text-[#64748B] bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
                   Belum ada sisa stok aktif untuk barang ini.
                 </p>
               ) : (
-                <div className="border border-[#E2DCD2] rounded-xl overflow-hidden">
+                <div className="border border-[#E2E8F0] rounded-xl overflow-hidden">
                   <table className="w-full text-xs">
                     <thead>
-                      <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[#6C665E] uppercase">
+                      <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#64748B] uppercase">
                         <th className="py-2 px-3 text-left">Tgl Masuk</th>
                         <th className="py-2 px-3 text-left">Nota / Sumber</th>
                         <th className="py-2 px-3 text-right">Qty Awal</th>
@@ -293,7 +294,7 @@ export function InventoryPage({
                         <th className="py-2 px-3 text-right">Nilai Sisa Stok</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#ECE7DE]">
+                    <tbody className="divide-y divide-[#F1F5F9]">
                       {selectedItem.layers.map((l) => (
                         <tr key={l.batchId}>
                           <td className="py-2 px-3">{formatDateID(l.date)}</td>
@@ -310,7 +311,7 @@ export function InventoryPage({
                           <td className="py-2 px-3 text-right font-mono tabular-nums">
                             {formatRupiah(l.unitCost)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-[#2C553A] tabular-nums">
+                          <td className="py-2 px-3 text-right font-mono font-bold text-[#059669] tabular-nums">
                             {formatRupiah(l.remainingValue)}
                           </td>
                         </tr>
@@ -322,18 +323,18 @@ export function InventoryPage({
             </div>
 
             <div>
-              <h4 className="text-sm font-bold text-[#181715] mb-2">
+              <h4 className="text-sm font-bold text-[#0F172A] mb-2">
                 Riwayat Keluar-Masuk (Kartu Stok Gudang)
               </h4>
               {selectedItem.movements.length === 0 ? (
-                <p className="text-xs text-[#6C665E] bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
+                <p className="text-xs text-[#64748B] bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
                   Belum ada pergerakan keluar-masuk untuk barang ini.
                 </p>
               ) : (
-                <div className="border border-[#E2DCD2] rounded-xl overflow-hidden max-h-64 overflow-y-auto">
+                <div className="border border-[#E2E8F0] rounded-xl overflow-hidden max-h-64 overflow-y-auto">
                   <table className="w-full text-xs">
                     <thead>
-                      <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[#6C665E] uppercase">
+                      <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#64748B] uppercase">
                         <th className="py-2 px-3 text-left">Tanggal</th>
                         <th className="py-2 px-3 text-left">Aktivitas</th>
                         <th className="py-2 px-3 text-left">Referensi / Pihak</th>
@@ -342,7 +343,7 @@ export function InventoryPage({
                         <th className="py-2 px-3 text-right">Sisa Saldo</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#ECE7DE]">
+                    <tbody className="divide-y divide-[#F1F5F9]">
                       {selectedItem.movements.map((m) => (
                         <tr key={m.id}>
                           <td className="py-2 px-3 whitespace-nowrap">{formatDateID(m.date)}</td>
@@ -358,7 +359,7 @@ export function InventoryPage({
                           </td>
                           <td
                             className={`py-2 px-3 text-right font-mono font-bold tabular-nums ${
-                              m.qtyChange >= 0 ? 'text-[#2C553A]' : 'text-[#9E2A2B]'
+                              m.qtyChange >= 0 ? 'text-[#059669]' : 'text-[#DC2626]'
                             }`}
                           >
                             {m.qtyChange >= 0 ? '+' : ''}

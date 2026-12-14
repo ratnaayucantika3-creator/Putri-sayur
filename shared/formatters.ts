@@ -83,11 +83,35 @@ export function generateInvoiceNumber(
   return `SYR/${initials}/${sequenceNumber}/${yyyymmdd}`;
 }
 
+export function generateSuratJalanNumber(
+  customerName: string,
+  sequenceNumber: number,
+  deliveryDate: string
+): string {
+  const cleanedWords = (customerName || 'UMUM')
+    .replace(/[.,/\\()-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0 && !/^(PT|CV|UD|PD|TB|FA)$/i.test(w));
+
+  let initials = 'UM';
+  if (cleanedWords.length === 1) {
+    initials = cleanedWords[0].slice(0, 2).toUpperCase();
+  } else if (cleanedWords.length >= 2) {
+    initials = cleanedWords
+      .slice(0, 3)
+      .map((w) => w[0].toUpperCase())
+      .join('');
+  }
+
+  const yyyymmdd = (deliveryDate || todayISO()).replace(/-/g, '').slice(0, 8);
+  return `SJ/${initials}/${sequenceNumber}/${yyyymmdd}`;
+}
+
 export function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-// Konversi angka ke Terbilang Bahasa Indonesia untuk Kwitansi resmi
 function terbilangCore(n: number): string {
   const satuan = [
     '', 'Satu', 'Dua', 'Tiga', 'Empat', 'Lima',

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingBag,
@@ -7,23 +7,24 @@ import {
   Settings,
   Menu,
   X,
-  CheckCircle2,
   AlertCircle,
   ChevronDown,
   LogOut,
+  RefreshCw,
 } from 'lucide-react';
 import { api, type CollectionKey } from './api';
-import type {
-  DatabaseState,
-  OrderPaymentSummary,
-  PaymentRecord,
-  Product,
-  SalesOrder,
-  StockOpname,
-  StockPurchase,
-  StoreExpense,
-  StoreProfile,
-  SupplierPaymentRecord,
+import {
+  isMasterRole,
+  type DatabaseState,
+  type OrderPaymentSummary,
+  type PaymentRecord,
+  type Product,
+  type SalesOrder,
+  type StockOpname,
+  type StockPurchase,
+  type StoreExpense,
+  type StoreProfile,
+  type SupplierPaymentRecord,
 } from '../shared/types';
 import {
   computeBalanceSheet,
@@ -32,6 +33,13 @@ import {
   computePurchaseSummaries,
 } from '../shared/financeEngine';
 import { todayISO } from '../shared/formatters';
+import {
+  patchCreateInState,
+  patchDeleteInState,
+  patchProfileInState,
+  patchUpdateInState,
+} from './lib/statePatch';
+import { subscribeSupabaseRealtime } from './lib/realtimeSync';
 import { DashboardPage } from './pages/DashboardPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { PaymentsPage } from './pages/PaymentsPage';
@@ -46,9 +54,23 @@ import { CatalogPage } from './pages/CatalogPage';
 import { SettingsPage, type SettingsSection } from './pages/SettingsPage';
 import { InvoiceModal } from './components/InvoiceModal';
 import { KwitansiModal } from './components/KwitansiModal';
+import { EntryLoadingScreen } from './components/EntryLoadingScreen';
+import {
+  CrudFeedbackPopup,
+  type CrudPopupKind,
+  type CrudPopupState,
+} from './components/CrudFeedbackPopup';
 import { LoginPage, DaysheetCopyright, type AuthSession } from './pages/LoginPage';
 
 const AUTH_STORAGE_KEY = 'segarledger_auth_user';
+const MASTER_ONLY_TABS = new Set([
+  'settings_paymentMethods',
+  'settings_users',
+  'expenses',
+  'cashflow',
+  'balance',
+  'export',
+]);
 
 interface NavGroup {
   id: string;
@@ -56,6 +78,15 @@ interface NavGroup {
   icon: React.ReactNode;
   children: { key: string; label: string; badge?: number }[];
 }
+
+const DEFAULT_TITLES: Record<CrudPopupKind, string> = {
+  create: 'Data Berhasil Ditambahkan',
+  update: 'Perubahan Berhasil Disimpan',
+  delete: 'Data Berhasil Dihapus',
+  rollback: 'Data Berhasil Dipulihkan',
+  sync: 'Sinkronisasi Realtime',
+  error: 'Proses Gagal',
+};
 
 export function App() {
   const [authUser, setAuthUser] = useState<AuthSession | null>(() => {
@@ -66,13 +97,20 @@ export function App() {
       return null;
     }
   });
+  const [publicProfile, setPublicProfile] = useState<StoreProfile | null>(null);
   const [db, setDb] = useState<DatabaseState | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [booting, setBooting] = useState(true);
+  const [entryLoading, setEntryLoading] = useState<{
+    active: boolean;
+    mode: 'boot' | 'entering';
+    stage: number;
+    user?: AuthSession;
+  }>({ active: true, mode: 'boot', stage: 1 });
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [syncChecking, setSyncChecking] = useState(false);
 
-  // Accordion state untuk menu sidebar dengan tanda panah
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     penjualan: true,
     gudang: true,
@@ -86,28 +124,140 @@ export function App() {
     summary?: OrderPaymentSummary;
   } | null>(null);
   const [preselectedOrderId, setPreselectedOrderId] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string; undoTxId?: string } | null>(null);
+  const [popup, setPopup] = useState<CrudPopupState | null>(null);
+  const popupIdRef = useRef(0);
 
-  const showToast = useCallback((text: string, type: 'ok' | 'err' = 'ok', undoTxId?: string) => {
-    setToast({ text, type, undoTxId });
-    setTimeout(() => setToast(null), undoTxId ? 8000 : 3400);
-  }, []);
+  const showPopup = useCallback(
+    (
+      kind: CrudPopupKind,
+      message: string,
+      opts?: { title?: string; undoTxId?: string; durationMs?: number }
+    ) => {
+      popupIdRef.current += 1;
+      setPopup({
+        id: popupIdRef.current,
+        kind,
+        title: opts?.title || DEFAULT_TITLES[kind],
+        message,
+        undoTxId: opts?.undoTxId,
+        durationMs: opts?.durationMs,
+      });
+    },
+    []
+  );
 
-  const refreshState = useCallback(async () => {
-    try {
-      const data = await api.getState();
-      setDb(data);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal memuat data dari server.');
-    } finally {
-      setLoading(false);
-    }
+  const fetchStateIfChanged = useCallback(
+    async (opts?: { force?: boolean; silent?: boolean }): Promise<boolean> => {
+      try {
+        const res = await api.getState({ force: opts?.force });
+        if (res.changed && res.data) {
+          setDb(res.data);
+          setPublicProfile(res.data.profile);
+          setError(null);
+          return true;
+        }
+        setError(null);
+        return false;
+      } catch (err) {
+        if (!opts?.silent) {
+          setError(err instanceof Error ? err.message : 'Gagal memuat data dari server.');
+        }
+        return false;
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        if (!authUser) {
+          setEntryLoading({ active: true, mode: 'boot', stage: 2 });
+          const prof = await api.getPublicProfile().catch(() => ({ changed: false, data: null }));
+          if (!cancelled && prof.data) setPublicProfile(prof.data);
+          if (!cancelled) {
+            setBooting(false);
+            setEntryLoading((prev) => ({ ...prev, active: false, stage: 4 }));
+          }
+          return;
+        }
+
+        setEntryLoading({ active: true, mode: 'boot', stage: 1, user: authUser });
+        await new Promise((r) => setTimeout(r, 140));
+        if (cancelled) return;
+        setEntryLoading({ active: true, mode: 'boot', stage: 2, user: authUser });
+        await fetchStateIfChanged({ force: true });
+        if (cancelled) return;
+        setEntryLoading({ active: true, mode: 'boot', stage: 3, user: authUser });
+        await new Promise((r) => setTimeout(r, 180));
+        if (cancelled) return;
+        setEntryLoading({ active: true, mode: 'boot', stage: 4, user: authUser });
+        await new Promise((r) => setTimeout(r, 180));
+      } finally {
+        if (!cancelled) {
+          setBooting(false);
+          setEntryLoading((prev) => ({ ...prev, active: false }));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    refreshState();
-  }, [refreshState]);
+    if (!authUser) return;
+
+    const unsubscribe = subscribeSupabaseRealtime({
+      onStatusChange: () => {},
+      onExternalChange: async (evt) => {
+        const changed = await fetchStateIfChanged({ force: false, silent: true });
+        if (changed) {
+          showPopup(
+            'sync',
+            `Perubahan terbaru pada tabel ${evt.table} otomatis disinkronkan.`,
+            { durationMs: 2400 }
+          );
+        }
+      },
+    });
+
+    return unsubscribe;
+  }, [authUser, fetchStateIfChanged, showPopup]);
+
+  useEffect(() => {
+    if (!authUser || !db?.users?.length) return;
+    const latest = db.users.find(
+      (u) =>
+        u.id === authUser.id ||
+        u.username.trim().toLowerCase() === authUser.username.trim().toLowerCase()
+    );
+    if (
+      latest &&
+      (latest.username !== authUser.username ||
+        latest.role !== authUser.role ||
+        latest.fullName !== authUser.fullName)
+    ) {
+      const synced: AuthSession = {
+        ...authUser,
+        id: latest.id,
+        username: latest.username,
+        fullName: latest.fullName,
+        role: latest.role,
+      };
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(synced));
+      setAuthUser(synced);
+    }
+  }, [authUser, db?.users]);
+
+  const canViewFinance = isMasterRole(authUser?.role);
+
+  useEffect(() => {
+    if (authUser && !canViewFinance && MASTER_ONLY_TABS.has(activeTab)) {
+      setActiveTab('dashboard');
+    }
+  }, [authUser, canViewFinance, activeTab]);
 
   const fifo = useMemo(() => (db ? computeFifoInventory(db) : null), [db]);
   const orderSummaries = useMemo(
@@ -123,43 +273,106 @@ export function App() {
     [db]
   );
 
-  const wrapMutation = async (fn: () => Promise<unknown>, successMsg: string) => {
+  const handleManualSyncCheck = async () => {
+    setSyncChecking(true);
     try {
-      const res = await fn();
-      await refreshState();
-      const undoTxId =
-        res && typeof res === 'object' && 'txId' in res && typeof (res as { txId?: unknown }).txId === 'string'
-          ? (res as { txId: string }).txId
-          : undefined;
-      showToast(successMsg, 'ok', undoTxId);
+      const changed = await fetchStateIfChanged({ force: false, silent: true });
+      if (changed) {
+        showPopup('sync', 'Data terbaru dari Supabase berhasil disinkronkan.', {
+          durationMs: 3200,
+        });
+      } else {
+        showPopup('sync', 'Data sudah paling baru (304 — tidak ada perubahan di Supabase).', {
+          title: 'Sudah Tersinkron',
+          durationMs: 2600,
+        });
+      }
+    } finally {
+      setSyncChecking(false);
+    }
+  };
+
+  const handleCreate = async (
+    col: CollectionKey,
+    data: Record<string, unknown>,
+    msg = 'Data baru berhasil disimpan'
+  ) => {
+    try {
+      const created = await api.createItem<Record<string, unknown>>(col, data);
+      const txId = api.getLastTxId();
+      setDb((prev) => (prev ? patchCreateInState(prev, col, created) : prev));
+      showPopup('create', msg, { undoTxId: txId });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Terjadi kesalahan.', 'err');
+      showPopup('error', err instanceof Error ? err.message : 'Gagal menyimpan data.');
+    }
+  };
+
+  const handleUpdate = async (
+    col: CollectionKey,
+    id: string,
+    data: Record<string, unknown>,
+    msg = 'Perubahan data berhasil disimpan'
+  ) => {
+    try {
+      const updated = await api.updateItem<Record<string, unknown>>(col, id, data);
+      const txId = api.getLastTxId();
+      setDb((prev) => (prev ? patchUpdateInState(prev, col, id, updated) : prev));
+      showPopup('update', msg, { undoTxId: txId });
+    } catch (err) {
+      showPopup('error', err instanceof Error ? err.message : 'Gagal memperbarui data.');
+    }
+  };
+
+  const handleDelete = async (
+    col: CollectionKey,
+    id: string,
+    msg = 'Data berhasil dihapus dari sistem'
+  ) => {
+    try {
+      const res = await api.deleteItem(col, id);
+      const txId = res.txId || api.getLastTxId();
+      setDb((prev) => (prev ? patchDeleteInState(prev, col, id) : prev));
+      showPopup('delete', msg, { undoTxId: txId });
+    } catch (err) {
+      showPopup('error', err instanceof Error ? err.message : 'Gagal menghapus data.');
     }
   };
 
   const handleQuickRollback = async (txId: string) => {
     try {
       await api.rollbackTransaction(txId);
-      await refreshState();
-      showToast('Data berhasil dikembalikan (Rollback)', 'ok');
+      await fetchStateIfChanged({ force: true });
+      showPopup('rollback', 'Transaksi dibatalkan dan data berhasil dikembalikan seperti semula.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal rollback data.', 'err');
+      showPopup('error', err instanceof Error ? err.message : 'Gagal melakukan rollback data.');
     }
   };
 
-  const handleCreate = (
-    col: CollectionKey,
-    data: Record<string, unknown>,
-    msg = 'Data berhasil ditambahkan'
-  ) => wrapMutation(() => api.createItem(col, data), msg);
-  const handleUpdate = (
-    col: CollectionKey,
-    id: string,
-    data: Record<string, unknown>,
-    msg = 'Perubahan berhasil disimpan'
-  ) => wrapMutation(() => api.updateItem(col, id, data), msg);
-  const handleDelete = (col: CollectionKey, id: string, msg = 'Data berhasil dihapus') =>
-    wrapMutation(() => api.deleteItem(col, id), msg);
+  const handleLoginSuccess = async (user: AuthSession) => {
+    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
+    api.resetSyncCache();
+    setAuthUser(user);
+    if (!isMasterRole(user.role) && MASTER_ONLY_TABS.has(activeTab)) {
+      setActiveTab('dashboard');
+    }
+
+    setEntryLoading({ active: true, mode: 'entering', stage: 1, user });
+    await new Promise((r) => setTimeout(r, 220));
+    setEntryLoading({ active: true, mode: 'entering', stage: 2, user });
+    await fetchStateIfChanged({ force: true });
+    setEntryLoading({ active: true, mode: 'entering', stage: 3, user });
+    await new Promise((r) => setTimeout(r, 260));
+    setEntryLoading({ active: true, mode: 'entering', stage: 4, user });
+    await new Promise((r) => setTimeout(r, 260));
+    setEntryLoading((prev) => ({ ...prev, active: false }));
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem(AUTH_STORAGE_KEY);
+    api.resetSyncCache();
+    setAuthUser(null);
+    setDb(null);
+  };
 
   const unpaidCount = orderSummaries.filter((o) => o.remainingAmount > 0).length;
   const unpaidSupplierCount = purchaseSummaries.filter((p) => p.remainingDebt > 0).length;
@@ -198,87 +411,92 @@ export function App() {
         { key: 'opname', label: 'Stok Opname (SO)' },
       ],
     },
-    {
-      id: 'keuangan',
-      label: 'Keuangan & Laporan',
-      icon: <Wallet className="w-4 h-4" />,
-      children: [
-        { key: 'settings_paymentMethods', label: 'Saldo Awal & Payment' },
-        { key: 'expenses', label: 'Pengeluaran Toko' },
-        { key: 'cashflow', label: 'Arus Kas (Cash Flow)' },
-        { key: 'balance', label: 'Neraca Simple' },
-        { key: 'export', label: 'Download Follow-Up' },
-      ],
-    },
+    ...(canViewFinance
+      ? [
+          {
+            id: 'keuangan',
+            label: 'Keuangan & Laporan',
+            icon: <Wallet className="w-4 h-4" />,
+            children: [
+              { key: 'settings_paymentMethods', label: 'Saldo Awal & Payment' },
+              { key: 'expenses', label: 'Pengeluaran Toko' },
+              { key: 'cashflow', label: 'Arus Kas (Cash Flow)' },
+              { key: 'balance', label: 'Neraca Simple' },
+              { key: 'export', label: 'Download Laporan' },
+            ],
+          },
+        ]
+      : []),
     {
       id: 'pengaturan',
       label: 'Pengaturan & Master',
       icon: <Settings className="w-4 h-4" />,
       children: [
-        { key: 'catalog', label: 'Katalog Sayur & Buah' },
+        { key: 'catalog', label: 'Katalog Barang' },
         { key: 'settings_customers', label: 'Customer & Departemen' },
+        { key: 'settings_customerPrices', label: 'Harga Jual Per Customer' },
         { key: 'settings_suppliers', label: 'Master Supplier' },
         { key: 'settings_units', label: 'Master Satuan' },
         { key: 'settings_pics', label: 'Master PIC' },
-        { key: 'settings_users', label: 'Akun Login' },
+        ...(canViewFinance ? [{ key: 'settings_users', label: 'Akun Login (Master)' }] : []),
         { key: 'settings_profile', label: 'Profil & Logo Toko' },
         { key: 'settings_transactions', label: 'Transaksi & Rollback' },
       ],
     },
   ];
 
-  // Auto-expand parent group when navigating programmatically
-  const navigateTo = useCallback((tabKey: string) => {
-    setActiveTab(tabKey);
-    setSidebarOpen(false);
-    const parent = navGroups.find((g) => g.children.some((c) => c.key === tabKey));
-    if (parent) {
-      setExpandedGroups((prev) => ({ ...prev, [parent.id]: true }));
-    }
-  }, []);
+  const navigateTo = useCallback(
+    (tabKey: string) => {
+      if (!canViewFinance && MASTER_ONLY_TABS.has(tabKey)) {
+        setActiveTab('dashboard');
+        setSidebarOpen(false);
+        return;
+      }
+      setActiveTab(tabKey);
+      setSidebarOpen(false);
+      const parent = navGroups.find((g) => g.children.some((c) => c.key === tabKey));
+      if (parent) {
+        setExpandedGroups((prev) => ({ ...prev, [parent.id]: true }));
+      }
+    },
+    [canViewFinance]
+  );
 
   const toggleGroup = (groupId: string) => {
     setExpandedGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
-  if (!authUser) {
+  if (entryLoading.active || (booting && authUser)) {
     return (
-      <LoginPage
-        profile={db?.profile || null}
-        onLoginSuccess={(user) => {
-          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
-          setAuthUser(user);
-        }}
+      <EntryLoadingScreen
+        profile={db?.profile || publicProfile}
+        userName={entryLoading.user?.fullName || authUser?.fullName}
+        userRole={entryLoading.user?.role || authUser?.role}
+        stage={entryLoading.stage}
+        mode={entryLoading.mode}
       />
     );
   }
 
-  const handleLogout = () => {
-    localStorage.removeItem(AUTH_STORAGE_KEY);
-    setAuthUser(null);
-  };
-
-  if (loading) {
+  if (!authUser) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F5F2EC]">
-        <div className="text-center space-y-2">
-          <p className="text-xl font-bold tracking-tight text-[#181715]">segarledger.</p>
-          <p className="text-xs text-[#6C665E]">Memuat data gudang & keuangan...</p>
-        </div>
-      </div>
+      <LoginPage
+        profile={publicProfile || db?.profile || null}
+        onLoginSuccess={handleLoginSuccess}
+      />
     );
   }
 
   if (error || !db || !fifo || !balanceSheet) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F5F2EC] p-4">
-        <div className="bg-white border border-[#F2C9C9] rounded-2xl p-6 max-w-md text-center space-y-3">
-          <AlertCircle className="w-10 h-10 text-[#9E2A2B] mx-auto" />
-          <h2 className="text-lg font-bold text-[#181715]">Koneksi Server Terputus</h2>
-          <p className="text-sm text-[#6C665E]">{error || 'Tidak dapat memuat database.'}</p>
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] p-4">
+        <div className="bg-white border border-[#FECACA] rounded-2xl p-6 max-w-md text-center space-y-3 shadow-sm">
+          <AlertCircle className="w-10 h-10 text-[#DC2626] mx-auto" />
+          <h2 className="text-lg font-bold text-[#0F172A]">Koneksi Server Terputus</h2>
+          <p className="text-sm text-[#64748B]">{error || 'Tidak dapat memuat database.'}</p>
           <button
-            onClick={refreshState}
-            className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white cursor-pointer"
+            onClick={() => fetchStateIfChanged({ force: true })}
+            className="px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] hover:bg-[#047857] text-white cursor-pointer transition"
           >
             Coba Lagi
           </button>
@@ -292,63 +510,60 @@ export function App() {
     : null;
 
   return (
-    <div className="min-h-screen flex bg-[#F5F2EC] text-[#181715]">
+    <div className="min-h-screen w-full flex bg-[#F8FAFC] text-[#0F172A]">
       {sidebarOpen && (
         <div
           onClick={() => setSidebarOpen(false)}
-          className="fixed inset-0 bg-[#181715]/50 z-30 lg:hidden"
+          className="fixed inset-0 bg-[#0F172A]/50 backdrop-blur-[2px] z-[35] lg:hidden"
         />
       )}
 
-      {/* Left Sidebar — Foldline Deep Espresso Editorial */}
       <aside
-        className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-72 bg-[#181715] text-[#EFECE6] flex flex-col transition-transform duration-200 no-print ${
+        className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-72 shrink-0 bg-[#0C1117] text-[#E2E8F0] border-r border-white/[0.07] flex flex-col transition-transform duration-200 no-print ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        {/* Store Logo + Brand Header */}
-        <div className="px-5 py-5 border-b border-[#2A2824] flex items-center justify-between gap-2">
+        <div className="px-5 py-5 border-b border-white/[0.07] flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
             <img
               src={db.profile.logoUrl || '/store-logo-default.svg'}
               alt={db.profile.storeName}
-              className="w-10 h-10 rounded-xl object-contain bg-white/10 border border-white/15 p-0.5 shrink-0"
+              className="w-10 h-10 rounded-xl object-contain bg-white/[0.06] border border-white/[0.1] p-0.5 shrink-0"
             />
             <div className="min-w-0">
-              <h1 className="text-base font-bold text-[#F5F2EC] tracking-tight leading-tight truncate">
+              <h1 className="text-base font-bold text-white tracking-tight leading-tight truncate">
                 {db.profile.storeName}
               </h1>
-              <p className="text-[11px] text-[#9A9489] mt-0.5 font-mono">
-                segarledger<span className="text-[#86B896]">.</span>
+              <p className="text-[11px] text-[#94A3B8] mt-0.5 font-mono">
+                segarledger<span className="text-[#10B981]">.</span>
               </p>
             </div>
           </div>
           <button
             onClick={() => setSidebarOpen(false)}
-            className="lg:hidden p-1.5 rounded-lg text-[#9A9489] hover:text-white"
+            className="lg:hidden p-1.5 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/[0.06]"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Navigation with Expandable Arrow Dropdowns */}
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1.5">
-          {/* Top-level Dashboard */}
           <button
             onClick={() => navigateTo('dashboard')}
             className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
               activeTab === 'dashboard'
-                ? 'bg-[#F5F2EC] text-[#181715]'
-                : 'text-[#D4CEC3] hover:bg-[#24221F] hover:text-white'
+                ? 'bg-white text-[#0F172A] shadow-sm'
+                : 'text-[#CBD5E1] hover:bg-white/[0.06] hover:text-white'
             }`}
           >
-            <LayoutDashboard className="w-4 h-4" />
+            <LayoutDashboard
+              className={`w-4 h-4 ${activeTab === 'dashboard' ? 'text-[#059669]' : 'text-[#94A3B8]'}`}
+            />
             <span>Dashboard</span>
           </button>
 
-          <div className="my-2 border-t border-[#2A2824]" />
+          <div className="my-2 border-t border-white/[0.07]" />
 
-          {/* Accordion Groups with Rotating Chevron Arrows */}
           {navGroups.map((group) => {
             const isOpen = !!expandedGroups[group.id];
             const hasActiveChild = group.children.some((c) => c.key === activeTab);
@@ -361,32 +576,32 @@ export function App() {
                   onClick={() => toggleGroup(group.id)}
                   className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
                     hasActiveChild && !isOpen
-                      ? 'bg-[#262420] text-[#F5F2EC]'
-                      : 'text-[#D4CEC3] hover:bg-[#24221F] hover:text-white'
+                      ? 'bg-white/[0.08] text-white'
+                      : 'text-[#CBD5E1] hover:bg-white/[0.06] hover:text-white'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 truncate">
-                    <span className={hasActiveChild ? 'text-[#86B896]' : 'text-[#9A9489]'}>
+                    <span className={hasActiveChild ? 'text-[#10B981]' : 'text-[#64748B]'}>
                       {group.icon}
                     </span>
                     <span className="truncate">{group.label}</span>
                   </span>
                   <span className="flex items-center gap-1.5 shrink-0">
                     {!isOpen && totalBadge > 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#9A4D1A]/40 text-[#F4C29B] text-[10px] font-bold">
+                      <span className="px-1.5 py-0.5 rounded bg-[#F59E0B]/20 text-[#FCD34D] text-[10px] font-bold">
                         {totalBadge}
                       </span>
                     )}
                     <ChevronDown
-                      className={`w-4 h-4 text-[#9A9489] transition-transform duration-200 ${
-                        isOpen ? 'rotate-180 text-[#F5F2EC]' : ''
+                      className={`w-4 h-4 text-[#64748B] transition-transform duration-200 ${
+                        isOpen ? 'rotate-180 text-[#CBD5E1]' : ''
                       }`}
                     />
                   </span>
                 </button>
 
                 {isOpen && (
-                  <div className="ml-5 pl-3 border-l border-[#2E2B27] space-y-0.5 py-1">
+                  <div className="ml-5 pl-3 border-l border-white/[0.08] space-y-0.5 py-1">
                     {group.children.map((child) => {
                       const active = activeTab === child.key;
                       return (
@@ -395,8 +610,8 @@ export function App() {
                           onClick={() => navigateTo(child.key)}
                           className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] transition cursor-pointer ${
                             active
-                              ? 'bg-[#F5F2EC] text-[#181715] font-bold'
-                              : 'text-[#B8B1A6] hover:text-white hover:bg-[#24221F] font-medium'
+                              ? 'bg-[#10B981]/15 text-[#34D399] font-semibold border border-[#10B981]/25'
+                              : 'text-[#94A3B8] hover:text-white hover:bg-white/[0.05] font-medium'
                           }`}
                         >
                           <span className="truncate">{child.label}</span>
@@ -404,8 +619,8 @@ export function App() {
                             <span
                               className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
                                 active
-                                  ? 'bg-[#181715] text-[#F5F2EC]'
-                                  : 'bg-[#9A4D1A]/35 text-[#F4C29B]'
+                                  ? 'bg-[#10B981] text-white'
+                                  : 'bg-[#F59E0B]/20 text-[#FCD34D]'
                               }`}
                             >
                               {child.badge}
@@ -421,15 +636,20 @@ export function App() {
           })}
         </nav>
 
-        {/* Footer User & Logout */}
-        <div className="p-4 border-t border-[#2A2824] flex items-center justify-between gap-2 text-xs">
+        <div className="p-4 border-t border-white/[0.07] bg-white/[0.02] flex items-center justify-between gap-2 text-xs">
           <div className="min-w-0">
-            <p className="font-bold text-[#F5F2EC] truncate">{authUser.fullName}</p>
-            <p className="text-[#9A9489] truncate mt-0.5">{authUser.role}</p>
+            <p className="font-bold text-white truncate">{authUser.fullName}</p>
+            <p
+              className={`truncate mt-0.5 font-mono text-[11px] font-semibold ${
+                canViewFinance ? 'text-[#34D399]' : 'text-[#94A3B8]'
+              }`}
+            >
+              {authUser.role}
+            </p>
           </div>
           <button
             onClick={handleLogout}
-            className="p-2 rounded-lg text-[#9A9489] hover:text-white hover:bg-[#2A2824] transition cursor-pointer shrink-0"
+            className="p-2 rounded-lg text-[#94A3B8] hover:text-white hover:bg-white/[0.08] transition cursor-pointer shrink-0"
             title="Keluar (Logout)"
           >
             <LogOut className="w-4 h-4" />
@@ -437,19 +657,26 @@ export function App() {
         </div>
       </aside>
 
-      {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="lg:hidden sticky top-0 z-20 bg-white border-b border-[#E2DCD2] px-4 py-3 flex items-center justify-between no-print">
+        <header className="lg:hidden sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0] px-4 py-3 flex items-center justify-between no-print">
           <button
             onClick={() => setSidebarOpen(true)}
-            className="p-2 rounded-xl border border-[#DCD5C9] text-[#181715]"
+            className="p-2 rounded-xl border border-[#CBD5E1] text-[#0F172A] hover:bg-[#F8FAFC]"
           >
             <Menu className="w-5 h-5" />
           </button>
-          <span className="font-bold text-[#181715] text-base tracking-tight">
-            segarledger<span className="text-[#2C553A]">.</span>
+          <span className="font-bold text-[#0F172A] text-base tracking-tight">
+            segarledger<span className="text-[#059669]">.</span>
           </span>
-          <span className="w-9" />
+          <button
+            type="button"
+            disabled={syncChecking}
+            onClick={handleManualSyncCheck}
+            className="p-2 rounded-xl border border-[#CBD5E1] text-[#059669] hover:bg-[#ECFDF5]"
+            title="Cek Sinkronisasi"
+          >
+            <RefreshCw className={`w-4 h-4 ${syncChecking ? 'animate-spin' : ''}`} />
+          </button>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-20 max-w-[1440px] w-full mx-auto">
@@ -459,6 +686,9 @@ export function App() {
               orderSummaries={orderSummaries}
               inventoryList={fifo.inventoryList}
               balanceSheet={balanceSheet}
+              opnameBreakdownById={fifo.opnameBreakdownById}
+              opnameItemImpactByKey={fifo.opnameItemImpactByKey}
+              canViewFinance={canViewFinance}
               onNavigate={navigateTo}
             />
           )}
@@ -467,6 +697,8 @@ export function App() {
             <OrdersPage
               db={db}
               orderSummaries={orderSummaries}
+              inventoryByProduct={fifo.inventoryByProduct}
+              canViewFinance={canViewFinance}
               onCreateOrder={(o: Partial<SalesOrder>) =>
                 handleCreate(
                   'orders',
@@ -527,32 +759,47 @@ export function App() {
               db={db}
               purchaseSummaries={purchaseSummaries}
               onCreatePurchase={async (p: Partial<StockPurchase>, payImmediately?: boolean) => {
-                await wrapMutation(
-                  async () => {
-                    const created = await api.createItem<StockPurchase>(
-                      'purchases',
-                      p as Record<string, unknown>
-                    );
-                    if (payImmediately && created.totalAmount > 0) {
-                      const ym = todayISO().slice(0, 7).replace('-', '');
-                      const spCount = (db.supplierPayments || []).length + 1;
-                      await api.createItem<SupplierPaymentRecord>('supplierPayments', {
-                        voucherNumber: `BYR-SUP-${ym}-${String(spCount).padStart(3, '0')}`,
-                        purchaseId: created.id,
-                        invoiceNumber: created.invoiceNumber,
-                        supplierName: created.supplierName,
-                        paymentDate: created.purchaseDate,
-                        amount: created.totalAmount,
-                        paymentMethod: created.paymentMethod,
-                        pic: created.pic,
-                        notes: `Pelunasan langsung nota ${created.invoiceNumber}`,
-                      });
-                    }
-                  },
-                  payImmediately
-                    ? 'Belanja stok & pelunasan supplier berhasil disimpan'
-                    : 'Belanja stok dicatat (masuk daftar Utang Supplier)'
-                );
+                try {
+                  const created = await api.createItem<StockPurchase>(
+                    'purchases',
+                    p as Record<string, unknown>
+                  );
+                  const purchaseTxId = api.getLastTxId();
+                  let createdSp: SupplierPaymentRecord | null = null;
+                  if (payImmediately && created.totalAmount > 0) {
+                    const ym = todayISO().slice(0, 7).replace('-', '');
+                    const spCount = (db.supplierPayments || []).length + 1;
+                    createdSp = await api.createItem<SupplierPaymentRecord>('supplierPayments', {
+                      voucherNumber: `BYR-SUP-${ym}-${String(spCount).padStart(3, '0')}`,
+                      purchaseId: created.id,
+                      invoiceNumber: created.invoiceNumber,
+                      supplierName: created.supplierName,
+                      paymentDate: created.purchaseDate,
+                      amount: created.totalAmount,
+                      paymentMethod: created.paymentMethod,
+                      pic: created.pic,
+                      notes: `Pelunasan langsung nota ${created.invoiceNumber}`,
+                    });
+                  }
+                  setDb((prev) => {
+                    if (!prev) return prev;
+                    let next = patchCreateInState(prev, 'purchases', created);
+                    if (createdSp) next = patchCreateInState(next, 'supplierPayments', createdSp);
+                    return next;
+                  });
+                  showPopup(
+                    'create',
+                    payImmediately
+                      ? 'Belanja stok & pelunasan supplier berhasil disimpan'
+                      : 'Belanja stok dicatat (masuk daftar Utang Supplier)',
+                    { undoTxId: purchaseTxId }
+                  );
+                } catch (err) {
+                  showPopup(
+                    'error',
+                    err instanceof Error ? err.message : 'Gagal menyimpan belanja stok.'
+                  );
+                }
               }}
               onUpdatePurchase={(id, p: Partial<StockPurchase>) =>
                 handleUpdate(
@@ -601,6 +848,10 @@ export function App() {
               db={db}
               inventoryByProduct={fifo.inventoryByProduct}
               opnameValueImpactById={fifo.opnameValueImpactById}
+              opnameBreakdownById={fifo.opnameBreakdownById}
+              opnameItemImpactByKey={fifo.opnameItemImpactByKey}
+              totalOpnameLoss={fifo.totalOpnameLoss}
+              totalOpnameGain={fifo.totalOpnameGain}
               onCreateOpname={(o: Partial<StockOpname>) =>
                 handleCreate(
                   'opnames',
@@ -620,7 +871,7 @@ export function App() {
             />
           )}
 
-          {activeTab === 'expenses' && (
+          {canViewFinance && activeTab === 'expenses' && (
             <ExpensesPage
               db={db}
               onCreateExpense={(e: Partial<StoreExpense>) =>
@@ -642,69 +893,194 @@ export function App() {
             />
           )}
 
-          {activeTab === 'cashflow' && <CashFlowPage db={db} />}
+          {canViewFinance && activeTab === 'cashflow' && <CashFlowPage db={db} />}
 
-          {activeTab === 'balance' && <BalanceSheetPage db={db} />}
+          {canViewFinance && activeTab === 'balance' && <BalanceSheetPage db={db} />}
 
-          {activeTab === 'export' && (
+          {canViewFinance && activeTab === 'export' && (
             <ExportPage
               db={db}
               orderSummaries={orderSummaries}
               purchaseSummaries={purchaseSummaries}
               inventoryList={fifo.inventoryList}
+              opnameItemImpactByKey={fifo.opnameItemImpactByKey}
             />
           )}
 
           {activeTab === 'catalog' && (
             <CatalogPage
               db={db}
-              onCreateProduct={(p: Partial<Product>) =>
-                handleCreate(
-                  'products',
-                  p as Record<string, unknown>,
-                  'Barang ditambahkan ke katalog'
-                )
-              }
-              onUpdateProduct={(id, p: Partial<Product>) =>
-                handleUpdate(
-                  'products',
-                  id,
-                  p as Record<string, unknown>,
-                  'Katalog barang diperbarui'
-                )
-              }
+              onCreateProduct={async (p: Partial<Product>, customerPriceEdits) => {
+                try {
+                  const created = await api.createItem<Product>(
+                    'products',
+                    p as Record<string, unknown>
+                  );
+                  const prodTxId = api.getLastTxId();
+                  const createdPrices: unknown[] = [];
+                  if (customerPriceEdits && customerPriceEdits.length > 0) {
+                    for (const cp of customerPriceEdits) {
+                      if (cp.deleted) continue;
+                      const saved = await api.createItem('customerPrices', {
+                        customerName: cp.customerName,
+                        productId: created.id,
+                        productName: created.name,
+                        category: created.category,
+                        unit: cp.unit || created.unit,
+                        sellPrice: cp.sellPrice,
+                      });
+                      createdPrices.push(saved);
+                    }
+                  }
+                  setDb((prev) => {
+                    if (!prev) return prev;
+                    let next = patchCreateInState(prev, 'products', created);
+                    for (const cp of createdPrices) {
+                      next = patchCreateInState(next, 'customerPrices', cp);
+                    }
+                    return next;
+                  });
+                  showPopup(
+                    'create',
+                    'Barang & harga jual per customer ditambahkan ke katalog',
+                    { undoTxId: prodTxId }
+                  );
+                } catch (err) {
+                  showPopup(
+                    'error',
+                    err instanceof Error ? err.message : 'Gagal menambah barang ke katalog.'
+                  );
+                }
+              }}
+              onUpdateProduct={async (id, p: Partial<Product>, customerPriceEdits) => {
+                try {
+                  const updated = await api.updateItem<Product>(
+                    'products',
+                    id,
+                    p as Record<string, unknown>
+                  );
+                  const prodTxId = api.getLastTxId();
+                  const patches: Array<
+                    | { kind: 'create'; item: unknown }
+                    | { kind: 'update'; id: string; item: unknown }
+                    | { kind: 'delete'; id: string }
+                  > = [];
+
+                  if (customerPriceEdits && customerPriceEdits.length > 0) {
+                    for (const cp of customerPriceEdits) {
+                      if (cp.deleted) {
+                        if (cp.existingId) {
+                          await api.deleteItem('customerPrices', cp.existingId);
+                          patches.push({ kind: 'delete', id: cp.existingId });
+                        }
+                      } else if (cp.existingId) {
+                        const saved = await api.updateItem('customerPrices', cp.existingId, {
+                          customerName: cp.customerName,
+                          productId: updated.id,
+                          productName: updated.name,
+                          category: updated.category,
+                          unit: cp.unit || updated.unit,
+                          sellPrice: cp.sellPrice,
+                        });
+                        patches.push({ kind: 'update', id: cp.existingId, item: saved });
+                      } else {
+                        const saved = await api.createItem('customerPrices', {
+                          customerName: cp.customerName,
+                          productId: updated.id,
+                          productName: updated.name,
+                          category: updated.category,
+                          unit: cp.unit || updated.unit,
+                          sellPrice: cp.sellPrice,
+                        });
+                        patches.push({ kind: 'create', item: saved });
+                      }
+                    }
+                  }
+
+                  setDb((prev) => {
+                    if (!prev) return prev;
+                    let next = patchUpdateInState(prev, 'products', id, updated);
+                    for (const patch of patches) {
+                      if (patch.kind === 'create') {
+                        next = patchCreateInState(next, 'customerPrices', patch.item);
+                      } else if (patch.kind === 'update') {
+                        next = patchUpdateInState(next, 'customerPrices', patch.id, patch.item);
+                      } else {
+                        next = patchDeleteInState(next, 'customerPrices', patch.id);
+                      }
+                    }
+                    return next;
+                  });
+                  showPopup(
+                    'update',
+                    'Katalog barang & harga jual per customer diperbarui',
+                    { undoTxId: prodTxId }
+                  );
+                } catch (err) {
+                  showPopup(
+                    'error',
+                    err instanceof Error ? err.message : 'Gagal memperbarui katalog barang.'
+                  );
+                }
+              }}
               onDeleteProduct={(id) =>
                 handleDelete('products', id, 'Barang dihapus dari katalog')
               }
             />
           )}
 
-          {settingsSection && (
+          {settingsSection &&
+            (canViewFinance ||
+              (settingsSection !== 'paymentMethods' && settingsSection !== 'users')) && (
             <SettingsPage
               activeSection={settingsSection}
               db={db}
               onCreate={(col, data) => handleCreate(col, data)}
               onUpdate={(col, id, data) => handleUpdate(col, id, data)}
               onDelete={(col, id) => handleDelete(col, id)}
-              onUpdateProfile={(profile: Partial<StoreProfile>) =>
-                wrapMutation(() => api.updateProfile(profile), 'Profil toko disimpan')
-              }
-              onResetDemo={() =>
-                wrapMutation(() => api.resetDatabase(), 'Database dikosongkan (bisa di-rollback di menu Transaksi)')
-              }
+              onUpdateProfile={async (profile: Partial<StoreProfile>) => {
+                try {
+                  const saved = await api.updateProfile(profile);
+                  const txId = api.getLastTxId();
+                  setDb((prev) => (prev ? patchProfileInState(prev, saved) : prev));
+                  setPublicProfile(saved);
+                  showPopup('update', 'Profil toko berhasil disimpan', { undoTxId: txId });
+                } catch (err) {
+                  showPopup(
+                    'error',
+                    err instanceof Error ? err.message : 'Gagal menyimpan profil toko.'
+                  );
+                }
+              }}
+              onResetDemo={async () => {
+                try {
+                  const fresh = await api.resetDatabase();
+                  const txId = api.getLastTxId();
+                  setDb(fresh);
+                  setPublicProfile(fresh.profile);
+                  showPopup(
+                    'delete',
+                    'Database dikosongkan. Anda bisa memulihkannya kapan saja lewat Rollback.',
+                    { title: 'Database Dikosongkan', undoTxId: txId }
+                  );
+                } catch (err) {
+                  showPopup(
+                    'error',
+                    err instanceof Error ? err.message : 'Gagal mereset database.'
+                  );
+                }
+              }}
               onAfterRollback={async (msg, type = 'ok') => {
-                await refreshState();
-                showToast(msg, type);
+                await fetchStateIfChanged({ force: true });
+                showPopup(type === 'ok' ? 'rollback' : 'error', msg);
               }}
             />
           )}
         </main>
 
-        {/* Fixed Bottom Copyright Footer with Transparent Black DaySheet PNG Logo */}
         <DaysheetCopyright fixed withSidebarOffset />
       </div>
 
-      {/* Global Print Modals */}
       <InvoiceModal
         open={!!invoiceTarget}
         onClose={() => setInvoiceTarget(null)}
@@ -724,32 +1100,11 @@ export function App() {
         profile={db.profile}
       />
 
-      {/* Toast Notification */}
-      {toast && (
-        <div
-          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-lg text-sm font-semibold no-print ${
-            toast.type === 'ok'
-              ? 'bg-[#181715] text-white border border-[#2C553A]'
-              : 'bg-[#9E2A2B] text-white'
-          }`}
-        >
-          {toast.type === 'ok' ? (
-            <CheckCircle2 className="w-4 h-4 text-[#A3D9B1] shrink-0" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0" />
-          )}
-          <span>{toast.text}</span>
-          {toast.undoTxId && (
-            <button
-              type="button"
-              onClick={() => handleQuickRollback(toast.undoTxId!)}
-              className="ml-1 px-2.5 py-1 text-xs font-bold rounded-lg bg-[#2C553A] text-white hover:bg-[#3A6F4C] cursor-pointer"
-            >
-              Rollback
-            </button>
-          )}
-        </div>
-      )}
+      <CrudFeedbackPopup
+        popup={popup}
+        onClose={() => setPopup(null)}
+        onRollback={handleQuickRollback}
+      />
     </div>
   );
 }

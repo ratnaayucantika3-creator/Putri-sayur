@@ -36,11 +36,6 @@ export interface PdfReportConfig {
   rows: Record<string, string | number>[];
 }
 
-/**
- * Generator Laporan PDF Eksekutif (jsPDF + autoTable)
- * Lengkap dengan Logo Toko, Kop Perusahaan, Metadata Filter, Kartu Ringkasan,
- * Tabel Zebra Terformat, Baris Total, dan Footer Halaman + Copyright daysheet.id.
- */
 export async function exportReportToPDF(config: PdfReportConfig): Promise<void> {
   const { title, subtitle, filename, profile, filters, summaryCards, rows } = config;
   if (rows.length === 0) return;
@@ -54,11 +49,9 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
   const marginX = 14;
   let y = 14;
 
-  // Header Accent Band (Warm Editorial Dark Ink)
-  doc.setFillColor(24, 23, 21);
+  doc.setFillColor(15, 23, 42);
   doc.rect(0, 0, pageW, 30, 'F');
 
-  // Store Logo (if available)
   const logoSrc = profile.logoUrl || '/store-logo-default.svg';
   const logoPng = await loadImageAsPngDataUrl(logoSrc);
   let textStartX = marginX;
@@ -69,20 +62,18 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
     textStartX = marginX + 22;
   }
 
-  // Store Info inside header band
-  doc.setTextColor(245, 242, 236);
+  doc.setTextColor(248, 250, 252);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.text(profile.storeName.toUpperCase(), textStartX, 13);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
-  doc.setTextColor(195, 190, 180);
+  doc.setTextColor(148, 163, 184);
   doc.text(`${profile.address}  •  Telp: ${profile.phone}`, textStartX, 18.5);
   doc.text(`Dicetak pada: ${formatDateLongID(todayISO())}`, textStartX, 23.5);
 
-  // Right side Report Badge
-  doc.setTextColor(163, 217, 177);
+  doc.setTextColor(52, 211, 153);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.text('LAPORAN RESMI', pageW - marginX, 12.5, { align: 'right' });
@@ -92,8 +83,7 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
 
   y = 38;
 
-  // Report Title & Subtitle
-  doc.setTextColor(24, 23, 21);
+  doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(14);
   doc.text(title, marginX, y);
@@ -101,46 +91,43 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
-  doc.setTextColor(108, 102, 94);
+  doc.setTextColor(100, 116, 139);
   doc.text(subtitle, marginX, y);
   y += 5;
 
-  // Filter Pills Strip
   if (filters.length > 0) {
-    doc.setFillColor(245, 242, 236);
-    doc.setDrawColor(226, 220, 210);
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
     doc.roundedRect(marginX, y, pageW - marginX * 2, 9, 2, 2, 'FD');
     doc.setFontSize(8);
-    doc.setTextColor(24, 23, 21);
+    doc.setTextColor(15, 23, 42);
     const filterText = filters.map((f) => `${f.label}: ${f.value}`).join('    |    ');
     doc.text(filterText, marginX + 3.5, y + 5.7);
     y += 13;
   }
 
-  // Optional Summary Cards
   if (summaryCards && summaryCards.length > 0) {
     const gap = 3;
     const cardW = (pageW - marginX * 2 - gap * (summaryCards.length - 1)) / summaryCards.length;
     summaryCards.forEach((card, i) => {
       const cx = marginX + i * (cardW + gap);
-      doc.setFillColor(252, 251, 249);
-      doc.setDrawColor(216, 210, 200);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
       doc.roundedRect(cx, y, cardW, 14, 2, 2, 'FD');
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7.2);
-      doc.setTextColor(108, 102, 94);
+      doc.setTextColor(100, 116, 139);
       doc.text(card.label.toUpperCase(), cx + 3.5, y + 5);
 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(10);
-      doc.setTextColor(24, 23, 21);
+      doc.setTextColor(15, 23, 42);
       doc.text(card.value, cx + 3.5, y + 10.8);
     });
     y += 18;
   }
 
-  // Detect numeric columns for clean right-alignment
   const numericColIdx = new Set<number>();
   columns.forEach((col, idx) => {
     const sample = rows.find((r) => typeof r[col] === 'number');
@@ -173,19 +160,19 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
       font: 'helvetica',
       fontSize: columns.length > 9 ? 7 : 8,
       cellPadding: { top: 2.4, right: 2.5, bottom: 2.4, left: 2.5 },
-      lineColor: [226, 220, 210],
+      lineColor: [226, 232, 240],
       lineWidth: 0.2,
-      textColor: [24, 23, 21],
+      textColor: [15, 23, 42],
       overflow: 'linebreak',
     },
     headStyles: {
-      fillColor: [24, 23, 21],
+      fillColor: [15, 23, 42],
       textColor: [255, 255, 255],
       fontStyle: 'bold',
       fontSize: columns.length > 9 ? 7 : 7.8,
     },
     alternateRowStyles: {
-      fillColor: [250, 248, 244],
+      fillColor: [248, 250, 252],
     },
     columnStyles,
     didParseCell: (hookData) => {
@@ -197,18 +184,18 @@ export async function exportReportToPDF(config: PdfReportConfig): Promise<void> 
           firstCell.startsWith('Saldo Akhir') ||
           firstCell.startsWith('Subtotal')
         ) {
-          hookData.cell.styles.fillColor = [236, 231, 222];
+          hookData.cell.styles.fillColor = [236, 253, 245];
           hookData.cell.styles.fontStyle = 'bold';
-          hookData.cell.styles.textColor = [24, 23, 21];
+          hookData.cell.styles.textColor = [4, 120, 87];
         }
       }
     },
     didDrawPage: () => {
       const pageNum = doc.getNumberOfPages();
-      doc.setDrawColor(226, 220, 210);
+      doc.setDrawColor(226, 232, 240);
       doc.line(marginX, pageH - 12, pageW - marginX, pageH - 12);
       doc.setFontSize(7.5);
-      doc.setTextColor(120, 114, 106);
+      doc.setTextColor(100, 116, 139);
       doc.text(
         `${profile.storeName}  •  Copyright by daysheet.id`,
         marginX,

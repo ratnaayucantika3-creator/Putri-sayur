@@ -13,15 +13,21 @@ import { startOfMonthISO } from './formatters';
 interface ChronologicalStockEvent {
   date: string;
   createdAt: string;
-  priority: number; // 1 = Purchase (in), 2 = Sale (out), 3 = Opname (adjust)
+  priority: number;
   kind: 'PURCHASE' | 'SALE' | 'OPNAME';
   refId: string;
   refNumber: string;
   party: string;
   pic: string;
   productId: string;
-  qty: number; // positive for purchase/sale; signed for opname
-  unitCost?: number; // for purchase
+  qty: number;
+  unitCost?: number;
+}
+
+export interface OpnameBreakdown {
+  loss: number;
+  gain: number;
+  net: number;
 }
 
 export interface FifoCalculationResult {
@@ -31,7 +37,11 @@ export interface FifoCalculationResult {
   orderCogsById: Map<string, number>;
   totalFifoCogs: number;
   totalOpnameShrinkageNet: number;
+  totalOpnameLoss: number;
+  totalOpnameGain: number;
   opnameValueImpactById: Map<string, number>;
+  opnameBreakdownById: Map<string, OpnameBreakdown>;
+  opnameItemImpactByKey: Map<string, { unitCost: number; valueImpact: number }>;
 }
 
 export function computeFifoInventory(
@@ -63,17 +73,21 @@ export function computeFifoInventory(
   }
 
   for (const order of db.orders) {
-    if (order.orderDate > cutoff) continue;
+    const isShipped = order.deliveryStatus === undefined || order.deliveryStatus === 'SHIPPED';
+    if (!isShipped) continue;
+    const stockOutDate = order.deliveryDate || order.orderDate;
+    if (stockOutDate > cutoff) continue;
     for (const item of order.items) {
+      if (item.fulfillmentStatus === 'CANCELED') continue;
       events.push({
-        date: order.orderDate,
+        date: stockOutDate,
         createdAt: order.createdAt,
         priority: 2,
         kind: 'SALE',
         refId: order.id,
-        refNumber: order.noPr,
+        refNumber: order.suratJalanNumber || order.noPr,
         party: `${order.customerName} (${order.department})`,
-        pic: order.pic,
+        pic: item.buyerPic || order.pic,
         productId: item.productId,
         qty: item.qty,
       });
@@ -126,8 +140,12 @@ export function computeFifoInventory(
 
   const orderCogsById = new Map<string, number>();
   const opnameValueImpactById = new Map<string, number>();
+  const opnameBreakdownById = new Map<string, OpnameBreakdown>();
+  const opnameItemImpactByKey = new Map<string, { unitCost: number; valueImpact: number }>();
   let totalFifoCogs = 0;
   let totalOpnameShrinkageNet = 0;
+  let totalOpnameLoss = 0;
+  let totalOpnameGain = 0;
 
   const consumeFromLayers = (
     productId: string,
@@ -240,10 +258,19 @@ export function computeFifoInventory(
         const shrinkQty = Math.abs(ev.qty);
         const { totalCost, avgCost } = consumeFromLayers(ev.productId, shrinkQty);
         totalOpnameShrinkageNet += totalCost;
+        totalOpnameLoss += totalCost;
         opnameValueImpactById.set(
           ev.refId,
           (opnameValueImpactById.get(ev.refId) || 0) - totalCost
         );
+        const curB = opnameBreakdownById.get(ev.refId) || { loss: 0, gain: 0, net: 0 };
+        curB.loss += totalCost;
+        curB.net = curB.gain - curB.loss;
+        opnameBreakdownById.set(ev.refId, curB);
+        opnameItemImpactByKey.set(`${ev.refId}:${ev.productId}`, {
+          unitCost: avgCost,
+          valueImpact: -totalCost,
+        });
 
         stat.opnameNetQty = Number((stat.opnameNetQty - shrinkQty).toFixed(4));
         stat.runningQty = Number((stat.runningQty - shrinkQty).toFixed(4));
@@ -279,10 +306,19 @@ export function computeFifoInventory(
         });
 
         totalOpnameShrinkageNet -= surplusVal;
+        totalOpnameGain += surplusVal;
         opnameValueImpactById.set(
           ev.refId,
           (opnameValueImpactById.get(ev.refId) || 0) + surplusVal
         );
+        const curB = opnameBreakdownById.get(ev.refId) || { loss: 0, gain: 0, net: 0 };
+        curB.gain += surplusVal;
+        curB.net = curB.gain - curB.loss;
+        opnameBreakdownById.set(ev.refId, curB);
+        opnameItemImpactByKey.set(`${ev.refId}:${ev.productId}`, {
+          unitCost: refUnitCost,
+          valueImpact: surplusVal,
+        });
 
         stat.opnameNetQty = Number((stat.opnameNetQty + ev.qty).toFixed(4));
         stat.runningQty = Number((stat.runningQty + ev.qty).toFixed(4));
@@ -347,7 +383,11 @@ export function computeFifoInventory(
     orderCogsById,
     totalFifoCogs,
     totalOpnameShrinkageNet,
+    totalOpnameLoss,
+    totalOpnameGain,
     opnameValueImpactById,
+    opnameBreakdownById,
+    opnameItemImpactByKey,
   };
 }
 
@@ -456,7 +496,6 @@ function computeCashDeltaUpTo(
     }
   }
 
-  // Semua pembayaran ke supplier (baik lunas langsung maupun cicilan utang) tercatat di supplierPayments
   for (const sp of db.supplierPayments || []) {
     if (inRange(sp.paymentDate)) {
       cash -= sp.amount;
@@ -543,9 +582,11 @@ export function computeCashFlow(
   const netCashChange = netOperatingCash + netInvestingCash + netFinancingCash;
   const closingCash = openingCash + netCashChange;
 
+  const defaultMethodName =
+    db.paymentMethods.find((pm) => pm.type !== 'credit')?.name || 'Tanpa Metode';
   const methodMap = new Map<string, number>();
   const addMethod = (m: string, delta: number) => {
-    const key = m || 'Tunai (Cash)';
+    const key = m || defaultMethodName;
     methodMap.set(key, (methodMap.get(key) || 0) + delta);
   };
 
@@ -620,7 +661,6 @@ export function computeBalanceSheet(
   const totalCurrentAssets = cashAndBank + accountsReceivable + inventoryFifoValue;
   const totalAssets = totalCurrentAssets + fixedAssets;
 
-  // Hutang Usaha (Accounts Payable) = Total Belanja Stok - Total Pembayaran ke Supplier
   const totalPurchasesVal = db.purchases
     .filter((p) => p.purchaseDate <= asOfDate)
     .reduce((s, p) => s + p.totalAmount, 0);
@@ -630,7 +670,6 @@ export function computeBalanceSheet(
   const accountsPayable = totalPurchasesVal - totalSupplierPaid;
   const totalLiabilities = accountsPayable;
 
-  // Ekuitas
   const additionalCapital = db.expenses
     .filter(
       (e) =>

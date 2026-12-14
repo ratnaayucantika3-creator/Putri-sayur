@@ -31,10 +31,6 @@ function getBackupIndexPath(): string {
   return path.join(config.backupDir, BACKUP_META_FILENAME);
 }
 
-// ============================================================================
-// DISK MONITORING (Native Node fs.statfsSync)
-// ============================================================================
-
 export function getDiskHealth(): DiskHealthInfo {
   ensureDirs();
   try {
@@ -69,10 +65,6 @@ export function getDiskHealth(): DiskHealthInfo {
   }
 }
 
-// ============================================================================
-// LEDGER STORAGE (Append-only NDJSON + optional Supabase mirror)
-// ============================================================================
-
 let ledgerLock: Promise<unknown> = Promise.resolve();
 
 function serializeLedgerTask<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -95,11 +87,9 @@ function readAllLedgerEntriesSync(): TransactionLogEntry[] {
     try {
       const parsed = JSON.parse(trimmed) as TransactionLogEntry;
       if (parsed.txId) {
-        // Later lines for the same txId override earlier status (e.g. COMMITTED -> ROLLED_BACK)
         map.set(parsed.txId, parsed);
       }
     } catch {
-      // Skip malformed line without corrupting rest of ledger
     }
   }
 
@@ -197,10 +187,8 @@ export async function recordTransaction(
     fs.appendFileSync(getLedgerPath(), `${JSON.stringify(entry)}\n`, 'utf-8');
   });
 
-  // Non-blocking mirror to Supabase transaction table if available
   void mirrorTransactionToSupabase(supabaseClient ?? getSupabaseAdmin(), entry);
 
-  // Trigger throttled auto-backup check (monthly retention or disk pressure)
   scheduleThrottledBackupCheck();
 
   return entry;
@@ -263,7 +251,6 @@ export function getTransactionById(txId: string): TransactionLogEntry | null {
   const found = entries.find((e) => e.txId === txId);
   if (found) return found;
 
-  // Fallback: also search inside archived gzip backups so even archived deletes can be rolled back!
   const backups = listBackupArchives();
   for (const b of backups) {
     const archivePath = path.join(config.backupDir, b.filename);
@@ -274,15 +261,10 @@ export function getTransactionById(txId: string): TransactionLogEntry | null {
       const inArchive = (payload.entries || []).find((e) => e.txId === txId);
       if (inArchive) return inArchive;
     } catch {
-      // ignore corrupted archive
     }
   }
   return null;
 }
-
-// ============================================================================
-// BACKUP ARCHIVES (1-MONTH RETENTION + DISK PRESSURE AUTO-ARCHIVING)
-// ============================================================================
 
 function readBackupIndexSync(): Record<string, BackupArchiveInfo> {
   ensureDirs();
@@ -328,7 +310,6 @@ export function listBackupArchives(): BackupArchiveInfo[] {
 }
 
 export function getBackupFilePath(filename: string): string | null {
-  // Prevent path traversal
   const safeName = path.basename(filename);
   if (!safeName.endsWith('.json.gz') || safeName !== filename) return null;
   const fullPath = path.join(config.backupDir, safeName);
@@ -439,7 +420,6 @@ async function archiveEntriesToFile(
   if (pruneActive) {
     rewriteLedgerEntriesSync(remaining);
 
-    // Also prune archived txIds from Supabase db_transaction_logs to keep DB lean
     const sb = getSupabaseAdmin();
     if (sb) {
       const archivedIds = toArchive.map((e) => e.txId);
@@ -491,7 +471,6 @@ export async function runAutoBackupCheck(options?: {
       };
     }
 
-    // Manual backup archives all current entries
     if (options?.manual) {
       const prune = Boolean(options.pruneAfterManual);
       return archiveEntriesToFile(entries, prune ? [] : entries, 'manual', prune);
@@ -503,7 +482,6 @@ export async function runAutoBackupCheck(options?: {
       ? fs.statSync(ledgerPath).size / (1024 * 1024)
       : 0;
 
-    // Trigger 1: Disk nearing capacity (>= TX_DISK_THRESHOLD_PERCENT) or ledger file too large (>= TX_MAX_LOG_MB)
     if (disk.isNearFull || ledgerSizeMb >= config.tx.maxLogMb) {
       const reason = disk.isNearFull ? 'disk_pressure' : 'log_size_limit';
       const cutIndex = Math.max(1, Math.floor(entries.length * 0.8));
@@ -520,7 +498,6 @@ export async function runAutoBackupCheck(options?: {
       return archiveEntriesToFile(toArchive, remaining, reason, true);
     }
 
-    // Trigger 2: Entries older than 1 month (TX_ARCHIVE_AFTER_DAYS, default 30 days)
     const cutoffMs = Date.now() - config.tx.archiveAfterDays * 24 * 60 * 60 * 1000;
     const expired = entries.filter((e) => new Date(e.timestamp).getTime() <= cutoffMs);
     if (expired.length > 0) {
@@ -547,7 +524,7 @@ let lastThrottledCheckAt = 0;
 
 function scheduleThrottledBackupCheck(): void {
   const now = Date.now();
-  const minIntervalMs = 5 * 60 * 1000; // Check at most every 5 minutes on write bursts
+  const minIntervalMs = 5 * 60 * 1000;
   if (now - lastThrottledCheckAt < minIntervalMs) return;
   lastThrottledCheckAt = now;
   void runAutoBackupCheck().catch((err) => {
@@ -560,7 +537,6 @@ let backupIntervalHandle: NodeJS.Timeout | null = null;
 export function startBackupScheduler(): void {
   if (backupIntervalHandle) return;
   const intervalMs = config.tx.backupCheckIntervalMinutes * 60 * 1000;
-  // Run an initial non-blocking check at startup
   void runAutoBackupCheck().catch((err) => {
     logger.error('tx.startup_backup_check_failed', err);
   });

@@ -22,6 +22,7 @@ export function SearchableSelect({
   className = '',
   compact = false,
   allowClear = false,
+  allowCustom = false,
   searchable,
   autoFilled = false,
 }: {
@@ -34,6 +35,7 @@ export function SearchableSelect({
   className?: string;
   compact?: boolean;
   allowClear?: boolean;
+  allowCustom?: boolean;
   searchable?: boolean;
   autoFilled?: boolean;
 }) {
@@ -52,10 +54,12 @@ export function SearchableSelect({
 
   const showSearch = searchable !== undefined ? searchable : options.length > 6;
 
-  const selected = useMemo(
-    () => options.find((o) => o.value === value) || null,
-    [options, value]
-  );
+  const selected = useMemo(() => {
+    const found = options.find((o) => o.value === value);
+    if (found) return found;
+    if (allowCustom && value) return { value, label: value };
+    return null;
+  }, [options, value, allowCustom]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -125,7 +129,6 @@ export function SearchableSelect({
     };
   }, [open, showSearch]);
 
-  // Group items neatly if group property is provided
   const groupedItems = useMemo(() => {
     const hasGroups = filtered.some((o) => o.group);
     if (!hasGroups) return [{ group: '', items: filtered }];
@@ -145,6 +148,7 @@ export function SearchableSelect({
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        title={selected?.label || placeholder}
         onClick={() => {
           if (!disabled) {
             setQuery('');
@@ -153,11 +157,11 @@ export function SearchableSelect({
         }}
         className={`w-full flex items-center justify-between gap-2 rounded-xl border text-left transition-all cursor-pointer select-none ${
           autoFilled
-            ? 'bg-[#EEF5F0] border-[#BFD7C6] text-[#1B4229] hover:border-[#8FB79C]'
-            : 'bg-white border-[#DCD5C9] text-[#181715] hover:border-[#B3ABA0]'
+            ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46] hover:border-[#8FB79C]'
+            : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#B3ABA0]'
         } ${
-          open ? 'border-[#181715] ring-2 ring-[#181715]/10' : ''
-        } ${disabled ? 'bg-[#F5F2EC] opacity-60 cursor-not-allowed' : ''} ${
+          open ? 'border-[#059669] ring-2 ring-[#10B981]/10' : ''
+        } ${disabled ? 'bg-[#F8FAFC] opacity-60 cursor-not-allowed' : ''} ${
           compact ? 'px-2.5 py-1.5 text-xs' : 'px-3.5 py-2 text-sm'
         }`}
       >
@@ -166,7 +170,7 @@ export function SearchableSelect({
             <img
               src={selected.imageUrl}
               alt=""
-              className="w-6 h-6 rounded-lg object-cover border border-[#E2DCD2] shrink-0"
+              className="w-6 h-6 rounded-lg object-cover border border-[#E2E8F0] shrink-0"
             />
           )}
           <div className="min-w-0 flex-1">
@@ -174,13 +178,13 @@ export function SearchableSelect({
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="font-semibold truncate">{selected.label}</span>
                 {selected.badge && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-[#ECE7DE] text-[#524C44] text-[10px] font-semibold shrink-0">
+                  <span className="px-1.5 py-0.5 rounded-full bg-[#F1F5F9] text-[#475569] text-[10px] font-semibold shrink-0">
                     {selected.badge}
                   </span>
                 )}
               </div>
             ) : (
-              <span className="text-[#9A9489] truncate">{placeholder}</span>
+              <span className="text-[#94A3B8] truncate">{placeholder}</span>
             )}
           </div>
         </div>
@@ -192,14 +196,14 @@ export function SearchableSelect({
                 e.stopPropagation();
                 onChange('');
               }}
-              className="p-0.5 rounded-full hover:bg-[#ECE7DE] text-[#6C665E]"
+              className="p-0.5 rounded-full hover:bg-[#F1F5F9] text-[#64748B]"
             >
               <X className="w-3.5 h-3.5" />
             </span>
           )}
           <ChevronDown
-            className={`w-4 h-4 text-[#6C665E] transition-transform duration-150 ${
-              open ? 'rotate-180 text-[#181715]' : ''
+            className={`w-4 h-4 text-[#64748B] transition-transform duration-150 ${
+              open ? 'rotate-180 text-[#0F172A]' : ''
             }`}
           />
         </div>
@@ -219,24 +223,45 @@ export function SearchableSelect({
               transform: coords.flipUp ? 'translateY(-100%)' : undefined,
               zIndex: 9999,
             }}
-            className="bg-white border border-[#DCD5C9] rounded-2xl shadow-2xl overflow-hidden animate-in fade-in duration-100"
+            className="bg-white border border-[#CBD5E1] rounded-2xl shadow-2xl overflow-hidden animate-in fade-in duration-100"
           >
             {showSearch && (
-              <div className="p-2.5 border-b border-[#ECE7DE] bg-[#F9F7F3]">
+              <div className="p-2.5 border-b border-[#F1F5F9] bg-[#F8FAFC]">
                 <div className="relative flex items-center">
-                  <Search className="w-3.5 h-3.5 text-[#8A8379] absolute left-3 pointer-events-none" />
+                  <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 pointer-events-none" />
                   <input
                     ref={inputRef}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const exact = filtered.find(
+                          (o) => o.label.toLowerCase() === query.trim().toLowerCase()
+                        );
+                        if (exact) {
+                          onChange(exact.value);
+                          setOpen(false);
+                        } else if (filtered.length > 0 && !allowCustom) {
+                          onChange(filtered[0].value);
+                          setOpen(false);
+                        } else if (allowCustom && query.trim()) {
+                          onChange(query.trim());
+                          setOpen(false);
+                        } else if (filtered.length > 0) {
+                          onChange(filtered[0].value);
+                          setOpen(false);
+                        }
+                      }
+                    }}
                     placeholder={searchPlaceholder}
-                    className="w-full pl-8 pr-7 py-1.5 text-xs rounded-xl border border-[#DCD5C9] bg-white text-[#181715] placeholder:text-[#9A9489] focus:outline-none focus:border-[#181715]"
+                    className="w-full pl-8 pr-7 py-1.5 text-xs rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#059669]"
                   />
                   {query && (
                     <button
                       type="button"
                       onClick={() => setQuery('')}
-                      className="absolute right-2.5 text-[#8A8379] hover:text-[#181715] cursor-pointer"
+                      className="absolute right-2.5 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
@@ -247,68 +272,100 @@ export function SearchableSelect({
 
             <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
               {filtered.length === 0 ? (
-                <div className="px-3.5 py-6 text-center text-xs text-[#8A8379]">
-                  Tidak ditemukan "{query}"
+                <div className="px-3.5 py-5 text-center text-xs text-[#94A3B8] space-y-2">
+                  <p>
+                    {query ? `Tidak ditemukan "${query}"` : 'Belum ada pilihan tersedia'}
+                  </p>
+                  {allowCustom && query.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChange(query.trim());
+                        setOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#059669] text-white font-semibold hover:bg-[#047857] cursor-pointer"
+                    >
+                      + Pakai "{query.trim()}"
+                    </button>
+                  )}
                 </div>
               ) : (
-                groupedItems.map((section) => (
-                  <div key={section.group || 'default'}>
-                    {section.group && (
-                      <p className="px-2.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[#8A8379]">
-                        {section.group}
-                      </p>
-                    )}
-                    {section.items.map((opt) => {
-                      const active = opt.value === value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            onChange(opt.value);
-                            setOpen(false);
-                          }}
-                          className={`w-full px-3 py-2 rounded-xl text-left flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#E8F0EA] text-[#1D3E29]'
-                              : 'hover:bg-[#F5F2EC] text-[#181715]'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            {opt.imageUrl && (
-                              <img
-                                src={opt.imageUrl}
-                                alt=""
-                                className="w-8 h-8 rounded-lg object-cover border border-[#E2DCD2] shrink-0"
-                              />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-xs font-semibold truncate">{opt.label}</span>
-                                {opt.badge && (
-                                  <span className="px-2 py-0.5 rounded-full bg-[#ECE7DE] text-[#524C44] text-[10px] font-semibold shrink-0">
-                                    {opt.badge}
-                                  </span>
+                <>
+                  {groupedItems.map((section) => (
+                    <div key={section.group || 'default'}>
+                      {section.group && (
+                        <p className="px-2.5 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-[#94A3B8]">
+                          {section.group}
+                        </p>
+                      )}
+                      {section.items.map((opt) => {
+                        const active = opt.value === value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => {
+                              onChange(opt.value);
+                              setOpen(false);
+                            }}
+                            className={`w-full px-3 py-2 rounded-xl text-left flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#ECFDF5] text-[#047857]'
+                                : 'hover:bg-[#F8FAFC] text-[#0F172A]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              {opt.imageUrl && (
+                                <img
+                                  src={opt.imageUrl}
+                                  alt=""
+                                  className="w-8 h-8 rounded-lg object-cover border border-[#E2E8F0] shrink-0"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-semibold truncate">{opt.label}</span>
+                                  {opt.badge && (
+                                    <span className="px-2 py-0.5 rounded-full bg-[#F1F5F9] text-[#475569] text-[10px] font-semibold shrink-0">
+                                      {opt.badge}
+                                    </span>
+                                  )}
+                                </div>
+                                {opt.sublabel && (
+                                  <p className="text-[11px] text-[#64748B] truncate mt-0.5">
+                                    {opt.sublabel}
+                                  </p>
                                 )}
                               </div>
-                              {opt.sublabel && (
-                                <p className="text-[11px] text-[#6C665E] truncate mt-0.5">
-                                  {opt.sublabel}
-                                </p>
-                              )}
                             </div>
-                          </div>
-                          {active && <Check className="w-4 h-4 text-[#2C553A] shrink-0" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))
+                            {active && <Check className="w-4 h-4 text-[#059669] shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                  {allowCustom &&
+                    query.trim() &&
+                    !options.some(
+                      (o) => o.label.toLowerCase() === query.trim().toLowerCase()
+                    ) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChange(query.trim());
+                          setOpen(false);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-left text-xs font-semibold text-[#047857] bg-[#ECFDF5]/70 hover:bg-[#ECFDF5] cursor-pointer"
+                      >
+                        + Pakai "{query.trim()}"
+                      </button>
+                    )}
+                </>
               )}
             </div>
 
             {options.length > 90 && !query && (
-              <div className="px-3 py-1.5 bg-[#F9F7F3] border-t border-[#ECE7DE] text-[10px] text-[#6C665E] text-center">
+              <div className="px-3 py-1.5 bg-[#F8FAFC] border-t border-[#F1F5F9] text-[10px] text-[#64748B] text-center">
                 Menampilkan 90 dari {options.length} data — ketik untuk mencari cepat
               </div>
             )}

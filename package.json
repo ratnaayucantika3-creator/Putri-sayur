@@ -9,7 +9,8 @@
     "dev:client": "vite",
     "build": "tsc -b && vite build",
     "start": "tsx server/index.ts",
-    "db:sync-supabase": "tsx server/syncToSupabase.ts"
+    "db:sync-supabase": "tsx server/syncToSupabase.ts",
+    "db:import-pricelist": "tsx server/importCustomerPriceList.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",

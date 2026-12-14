@@ -42,7 +42,7 @@ export function InvoiceModal({
         <>
           <button
             onClick={onClose}
-            className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#ECE7DE] cursor-pointer"
+            className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
           >
             Tutup
           </button>
@@ -56,12 +56,10 @@ export function InvoiceModal({
         </>
       }
     >
-      {/* Dokumen Invoice 100% Hitam Putih dengan sudut rounded halus & elegan */}
       <div
         id="printable-document"
         className="bg-white border-2 border-black rounded-3xl p-8 sm:p-10 text-black space-y-6"
       >
-        {/* Kop Perusahaan & Judul INVOICE */}
         <div className="flex flex-col sm:flex-row justify-between items-start gap-5 pb-5 border-b-[3px] border-double border-black">
           <div className="flex items-start gap-4">
             <img
@@ -102,7 +100,6 @@ export function InvoiceModal({
           </div>
         </div>
 
-        {/* Grid Informasi Customer & Dokumen (Rounded Soft Cards) */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 text-xs">
           <div className="sm:col-span-7 border border-black/80 rounded-2xl p-4 space-y-1">
             <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-neutral-600">
@@ -149,7 +146,6 @@ export function InvoiceModal({
           </div>
         </div>
 
-        {/* Tabel Rincian Barang — Rounded Frame */}
         <div className="overflow-hidden border border-black rounded-2xl">
           <table className="w-full text-xs">
             <thead>
@@ -195,7 +191,6 @@ export function InvoiceModal({
           </table>
         </div>
 
-        {/* Terbilang Box — Rounded Pill Frame */}
         <div className="border border-black rounded-2xl bg-neutral-100 px-5 py-3 flex flex-wrap items-baseline gap-2">
           <span className="text-[10px] font-extrabold uppercase tracking-[0.15em] text-black">
             Terbilang:
@@ -205,7 +200,6 @@ export function InvoiceModal({
           </span>
         </div>
 
-        {/* Rekening & Ringkasan Total */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-5 pt-1 items-start">
           <div className="sm:col-span-7 border border-dashed border-black rounded-2xl p-4 text-[11px] space-y-1">
             <p className="font-extrabold uppercase tracking-wider text-black">
@@ -243,7 +237,6 @@ export function InvoiceModal({
           </div>
         </div>
 
-        {/* Blok Tanda Tangan */}
         <div className="grid grid-cols-2 gap-10 pt-8 text-xs text-center">
           <div>
             <p className="text-neutral-700">Diterima Oleh,</p>

@@ -44,7 +44,7 @@ export function KwitansiModal({
         <>
           <button
             onClick={onClose}
-            className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#ECE7DE] cursor-pointer"
+            className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
           >
             Tutup
           </button>
@@ -58,13 +58,11 @@ export function KwitansiModal({
         </>
       }
     >
-      {/* Dokumen Kwitansi 100% Hitam-Putih — Bingkai Ganda Rounded Elegan */}
       <div
         id="printable-document"
         className="bg-white border-2 border-black rounded-3xl p-2 text-black"
       >
         <div className="border border-black rounded-[20px] p-6 sm:p-8 space-y-5">
-          {/* Header Kwitansi */}
           <div className="flex flex-col sm:flex-row justify-between items-start gap-4 pb-4 border-b-2 border-black">
             <div className="flex items-start gap-3.5">
               <img
@@ -95,7 +93,6 @@ export function KwitansiModal({
             </div>
           </div>
 
-          {/* Baris Resmi Kwitansi */}
           <div className="space-y-3 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-1 border-b border-neutral-300 pb-2.5">
               <span className="sm:col-span-4 font-semibold uppercase tracking-wider text-neutral-600">
@@ -149,7 +146,6 @@ export function KwitansiModal({
             </div>
           </div>
 
-          {/* Box Nominal & Ringkasan Sisa (Rounded) */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 pt-2">
             <div className="border-2 border-black rounded-2xl bg-neutral-100 px-6 py-3.5 min-w-[230px]">
               <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-neutral-600">
@@ -186,7 +182,6 @@ export function KwitansiModal({
             )}
           </div>
 
-          {/* Tanda Tangan */}
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end gap-6 pt-6 text-xs">
             <div className="text-[11px] text-neutral-700 space-y-0.5">
               <p>

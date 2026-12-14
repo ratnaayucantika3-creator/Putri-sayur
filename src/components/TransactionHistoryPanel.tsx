@@ -126,54 +126,53 @@ export function TransactionHistoryPanel({
 
   return (
     <div className="space-y-4">
-      {/* Status Disk & Auto-Backup Policy Cards */}
       {status && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-          <div className="bg-[#181715] text-white rounded-2xl p-4 space-y-2">
-            <div className="flex items-center justify-between text-xs text-[#A8A298]">
+          <div className="bg-[#059669] text-white rounded-2xl p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs text-[#94A3B8]">
               <span className="inline-flex items-center gap-1.5 font-semibold">
-                <HardDrive className="w-3.5 h-3.5 text-[#A3D9B1]" /> Kapasitas Disk Backup
+                <HardDrive className="w-3.5 h-3.5 text-[#6EE7B7]" /> Kapasitas Disk Backup
               </span>
               <span className="font-mono font-bold text-white">{status.disk.usedPercent}%</span>
             </div>
             <div className="w-full h-2 rounded-full bg-white/15 overflow-hidden">
               <div
                 className={`h-full transition-all ${
-                  status.disk.isNearFull ? 'bg-[#E56B6F]' : 'bg-[#86B896]'
+                  status.disk.isNearFull ? 'bg-[#E56B6F]' : 'bg-[#34D399]'
                 }`}
                 style={{ width: `${Math.min(status.disk.usedPercent, 100)}%` }}
               />
             </div>
-            <p className="text-[11px] text-[#CFC8BC]">
+            <p className="text-[11px] text-[#CBD5E1]">
               Sisa kosong: <strong>{formatBytes(status.disk.freeBytes)}</strong> • Auto-backup aktif
               saat disk ≥ {status.disk.thresholdPercent}% atau log ≥ {status.maxLogMb} MB.
             </p>
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 space-y-1.5">
-            <p className="text-xs font-semibold text-[#6C665E] flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#2C553A]" /> Retensi Transaksi Aktif
+          <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 space-y-1.5">
+            <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#059669]" /> Retensi Transaksi Aktif
             </p>
-            <p className="text-xl font-mono font-bold text-[#181715]">
+            <p className="text-xl font-mono font-bold text-[#0F172A]">
               {status.activeEntryCount}{' '}
-              <span className="text-xs font-sans font-normal text-[#6C665E]">
+              <span className="text-xs font-sans font-normal text-[#64748B]">
                 transaksi ({formatBytes(status.ledgerSizeBytes)})
               </span>
             </p>
-            <p className="text-[11px] text-[#6C665E]">
+            <p className="text-[11px] text-[#64748B]">
               Umur log tertua: <strong>{status.oldestEntryAgeDays} hari</strong> • Arsip otomatis
               ke file <code className="font-mono">.json.gz</code> setiap{' '}
               <strong>{status.archiveAfterDays} hari</strong> (1 bulan).
             </p>
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 flex flex-col justify-between gap-2">
+          <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 flex flex-col justify-between gap-2">
             <div>
-              <p className="text-xs font-semibold text-[#6C665E] flex items-center gap-1.5">
-                <Archive className="w-3.5 h-3.5 text-[#181715]" /> Arsip File Backup (
+              <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
+                <Archive className="w-3.5 h-3.5 text-[#0F172A]" /> Arsip File Backup (
                 {status.backups.length})
               </p>
-              <p className="text-[11px] text-[#6C665E] mt-1">
+              <p className="text-[11px] text-[#64748B] mt-1">
                 Snapshot transaksi terkompresi (.json.gz) lokal & Supabase Storage.
               </p>
             </div>
@@ -182,14 +181,14 @@ export function TransactionHistoryPanel({
                 type="button"
                 disabled={backingUp}
                 onClick={() => handleManualBackup(false)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-50 cursor-pointer"
               >
                 <Archive className="w-3.5 h-3.5" /> {backingUp ? 'Membackup...' : 'Backup Sekarang'}
               </button>
               <button
                 type="button"
                 onClick={loadData}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#F5F2EC] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F8FAFC] cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Muat Ulang
               </button>
@@ -198,14 +197,13 @@ export function TransactionHistoryPanel({
         </div>
       )}
 
-      {/* Transaction Table with 1-Click Rollback */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
-        <div className="p-4 border-b border-[#ECE7DE] flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
+        <div className="p-4 border-b border-[#F1F5F9] flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-bold text-[#181715]">
+            <h3 className="text-sm font-bold text-[#0F172A]">
               Log Transaksi Database & Rollback (Anti Salah Hapus)
             </h3>
-            <p className="text-xs text-[#6C665E]">
+            <p className="text-xs text-[#64748B]">
               Setiap DELETE, UPDATE, CREATE, dan RESET tercatat atomik. Klik Rollback untuk
               mengembalikan data beserta relasinya.
             </p>
@@ -218,8 +216,8 @@ export function TransactionHistoryPanel({
                 onClick={() => setActionFilter(act)}
                 className={`px-2.5 py-1 text-xs font-semibold rounded-lg border transition cursor-pointer ${
                   actionFilter === act
-                    ? 'bg-[#181715] text-white border-[#181715]'
-                    : 'bg-[#F9F7F3] text-[#47423B] border-[#E2DCD2] hover:border-[#181715]'
+                    ? 'bg-[#059669] text-white border-[#059669]'
+                    : 'bg-[#F8FAFC] text-[#334155] border-[#E2E8F0] hover:border-[#059669]'
                 }`}
               >
                 {act === 'ALL' ? 'Semua' : act}
@@ -231,7 +229,7 @@ export function TransactionHistoryPanel({
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
-              <tr className="bg-[#FAF8F4] text-[11px] uppercase tracking-wider text-[#6C665E] border-b border-[#ECE7DE]">
+              <tr className="bg-[#F8FAFC] text-[11px] uppercase tracking-wider text-[#64748B] border-b border-[#F1F5F9]">
                 <th className="py-3 px-4 text-left">Waktu</th>
                 <th className="py-3 px-4 text-left">Aksi</th>
                 <th className="py-3 px-4 text-left">Tabel & Ringkasan</th>
@@ -240,16 +238,16 @@ export function TransactionHistoryPanel({
                 <th className="py-3 px-4 text-right">Rollback</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#ECE7DE]">
+            <tbody className="divide-y divide-[#F1F5F9]">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-xs text-[#6C665E]">
+                  <td colSpan={6} className="py-8 text-center text-xs text-[#64748B]">
                     Memuat riwayat transaksi...
                   </td>
                 </tr>
               ) : transactions.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-xs text-[#6C665E]">
+                  <td colSpan={6} className="py-8 text-center text-xs text-[#64748B]">
                     Belum ada catatan transaksi yang sesuai filter.
                   </td>
                 </tr>
@@ -257,28 +255,28 @@ export function TransactionHistoryPanel({
                 transactions.map((tx) => {
                   const canRollback = tx.status === 'COMMITTED' && tx.action !== 'ROLLBACK';
                   return (
-                    <tr key={tx.txId} className="hover:bg-[#FAF8F4]">
-                      <td className="py-2.5 px-4 text-xs font-mono text-[#6C665E] whitespace-nowrap">
+                    <tr key={tx.txId} className="hover:bg-[#F8FAFC]">
+                      <td className="py-2.5 px-4 text-xs font-mono text-[#64748B] whitespace-nowrap">
                         {formatDateTime(tx.timestamp)}
-                        <div className="text-[10px] text-[#9A9489]">{tx.durationMs} ms</div>
+                        <div className="text-[10px] text-[#94A3B8]">{tx.durationMs} ms</div>
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <Badge color={actionColor(tx.action)}>{tx.action}</Badge>
                       </td>
                       <td className="py-2.5 px-4">
-                        <p className="font-semibold text-[#181715] text-xs">{tx.summary}</p>
-                        <p className="text-[11px] font-mono text-[#8A8379]">
+                        <p className="font-semibold text-[#0F172A] text-xs">{tx.summary}</p>
+                        <p className="text-[11px] font-mono text-[#94A3B8]">
                           {tx.collection} • tx:{tx.txId.slice(0, 8)}
                         </p>
                         {tx.errorMessage && (
-                          <p className="text-[11px] text-[#9E2A2B] mt-0.5 flex items-center gap-1">
+                          <p className="text-[11px] text-[#DC2626] mt-0.5 flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3 shrink-0" /> {tx.errorMessage}
                           </p>
                         )}
                       </td>
-                      <td className="py-2.5 px-4 text-xs text-[#47423B] whitespace-nowrap">
+                      <td className="py-2.5 px-4 text-xs text-[#334155] whitespace-nowrap">
                         <div className="font-semibold">{tx.actor}</div>
-                        <div className="text-[10px] font-mono text-[#8A8379]">{tx.storageMode}</div>
+                        <div className="text-[10px] font-mono text-[#94A3B8]">{tx.storageMode}</div>
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <Badge
@@ -303,7 +301,7 @@ export function TransactionHistoryPanel({
                             <RotateCcw className="w-3.5 h-3.5" /> Rollback
                           </button>
                         ) : (
-                          <span className="text-xs text-[#9A9489]">-</span>
+                          <span className="text-xs text-[#94A3B8]">-</span>
                         )}
                       </td>
                     </tr>
@@ -315,30 +313,29 @@ export function TransactionHistoryPanel({
         </div>
       </div>
 
-      {/* Daftar File Backup Terkompresi */}
       {status && status.backups.length > 0 && (
-        <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
-          <div className="p-4 border-b border-[#ECE7DE]">
-            <h3 className="text-sm font-bold text-[#181715]">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
+          <div className="p-4 border-b border-[#F1F5F9]">
+            <h3 className="text-sm font-bold text-[#0F172A]">
               File Arsip Backup Transaksi (.json.gz)
             </h3>
           </div>
-          <div className="divide-y divide-[#ECE7DE]">
+          <div className="divide-y divide-[#F1F5F9]">
             {status.backups.map((b) => (
               <div
                 key={b.filename}
-                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[#FAF8F4]"
+                className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-[#F8FAFC]"
               >
                 <div>
-                  <p className="text-xs font-mono font-bold text-[#181715]">{b.filename}</p>
-                  <p className="text-[11px] text-[#6C665E]">
+                  <p className="text-xs font-mono font-bold text-[#0F172A]">{b.filename}</p>
+                  <p className="text-[11px] text-[#64748B]">
                     {formatDateTime(b.createdAt)} • {b.entryCount} transaksi •{' '}
                     {formatBytes(b.sizeBytes)} • Pemicu: <strong>{b.reason}</strong>
                   </p>
                 </div>
                 <a
                   href={api.getBackupDownloadUrl(b.filename)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#DCD5C9] text-[#181715] hover:bg-[#F5F2EC]"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#CBD5E1] text-[#0F172A] hover:bg-[#F8FAFC]"
                 >
                   <Download className="w-3.5 h-3.5" /> Download
                 </a>

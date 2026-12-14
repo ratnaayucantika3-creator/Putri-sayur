@@ -107,7 +107,6 @@ function emit(level: LogLevel, event: string, fields: Record<string, unknown> = 
     ...fields,
   };
 
-  // Strip undefined top-level properties for clean Cloudflare Observability indexing
   for (const key of Object.keys(entry)) {
     if (entry[key] === undefined) delete entry[key];
   }
@@ -214,6 +213,7 @@ export interface RequestTraceContext {
   requestId: string;
   cfRay?: string;
   actor: string;
+  actorId?: string;
   startedAt: number;
 }
 
@@ -229,19 +229,20 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
   const cfRay = req.header('cf-ray') || undefined;
   const requestId = req.header('x-request-id') || cfRay || crypto.randomUUID();
   const actor = req.header('x-actor') || 'anonymous';
+  const actorId = req.header('x-actor-id') || undefined;
   const startedAt = performance.now();
 
   req.trace = {
     requestId,
     cfRay,
     actor,
+    actorId,
     startedAt,
   };
 
   res.setHeader('x-request-id', requestId);
 
   res.on('finish', () => {
-    // Only log API endpoints (avoid noise from static JS/CSS assets)
     if (!req.path.startsWith('/api')) return;
     const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
     const level: LogLevel =

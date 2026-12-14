@@ -1,4 +1,21 @@
-export type ProductCategory = 'Sayur' | 'Buah';
+export type ProductCategory = string;
+
+export const PRODUCT_CATEGORY_PRESETS: string[] = [
+  'Sayur',
+  'Buah',
+  'Lainnya',
+];
+
+export interface CustomerProductPrice {
+  id: string;
+  customerName: string;
+  productId: string;
+  productName: string;
+  category: ProductCategory;
+  unit: string;
+  sellPrice: number;
+  notes?: string;
+}
 
 export interface UnitItem {
   id: string;
@@ -29,7 +46,7 @@ export interface Customer {
   id: string;
   name: string;
   defaultDepartment: string;
-  departments?: string[]; // 1 customer bisa memiliki banyak departemen dengan alamat otomatis sama
+  departments?: string[];
   phone?: string;
   address?: string;
   notes?: string;
@@ -44,12 +61,20 @@ export interface Supplier {
   notes?: string;
 }
 
+export type UserRole = 'Master' | 'Admin';
+
+export function isMasterRole(role?: string | null): boolean {
+  return String(role || '').trim().toLowerCase() === 'master';
+}
+
 export interface UserAccount {
   id: string;
   username: string;
   password: string;
+  passwordMasked?: string;
   fullName: string;
   role: string;
+  isActive?: boolean;
 }
 
 export interface PicPerson {
@@ -84,6 +109,8 @@ export interface StoreProfile {
   initialCapitalDate: string;
 }
 
+export type OrderItemFulfillmentStatus = 'PENDING' | 'READY' | 'CANCELED';
+
 export interface OrderLineItem {
   id: string;
   productId: string;
@@ -93,15 +120,20 @@ export interface OrderLineItem {
   qty: number;
   catalogPrice: number;
   subtotal: number;
+  buyerPic?: string;
+  fulfillmentStatus?: OrderItemFulfillmentStatus;
+  shortfallNote?: string;
 }
+
+export type OrderDeliveryStatus = 'DRAFT' | 'READY_TO_SHIP' | 'SHIPPED';
 
 export interface SalesOrder {
   id: string;
-  invoiceNumber?: string; // Format: SYR/INISIAL/URUTAN/YYYYMMDD
+  invoiceNumber?: string;
   invoiceSeq?: number;
   noPo: string;
   noPr: string;
-  orderDate: string; // YYYY-MM-DD
+  orderDate: string;
   customerName: string;
   customerAddress?: string;
   department: string;
@@ -109,6 +141,11 @@ export interface SalesOrder {
   items: OrderLineItem[];
   totalAmount: number;
   notes?: string;
+  deliveryStatus?: OrderDeliveryStatus;
+  deliveryDate?: string;
+  suratJalanNumber?: string;
+  batchLabel?: string;
+  parentOrderId?: string;
   createdAt: string;
 }
 
@@ -119,7 +156,7 @@ export interface PaymentRecord {
   noPr: string;
   noPo: string;
   customerName: string;
-  paymentDate: string; // YYYY-MM-DD
+  paymentDate: string;
   amount: number;
   paymentMethod: string;
   pic: string;
@@ -142,12 +179,12 @@ export interface PurchaseLineItem {
 export interface StockPurchase {
   id: string;
   invoiceNumber: string;
-  purchaseDate: string; // YYYY-MM-DD
-  dueDate?: string; // Tanggal jatuh tempo jika utang/tempo
+  purchaseDate: string;
+  dueDate?: string;
   supplierName: string;
   supplierAddress?: string;
   paymentMethod: string;
-  isCredit: boolean; // true = Tempo/Hutang awal (dibayar via supplierPayments)
+  isCredit: boolean;
   pic: string;
   items: PurchaseLineItem[];
   totalAmount: number;
@@ -161,7 +198,7 @@ export interface SupplierPaymentRecord {
   purchaseId: string;
   invoiceNumber: string;
   supplierName: string;
-  paymentDate: string; // YYYY-MM-DD
+  paymentDate: string;
   amount: number;
   paymentMethod: string;
   pic: string;
@@ -175,12 +212,12 @@ export type ExpenseGroup = 'operasional' | 'investasi' | 'pendanaan';
 export interface StoreExpense {
   id: string;
   voucherNumber: string;
-  expenseDate: string; // YYYY-MM-DD
+  expenseDate: string;
   group: ExpenseGroup;
   category: string;
   description: string;
   amount: number;
-  direction: 'out' | 'in'; // 'in' only for Setoran Modal Tambahan
+  direction: 'out' | 'in';
   paymentMethod: string;
   pic: string;
   notes?: string;
@@ -194,14 +231,14 @@ export interface StockOpnameItem {
   unit: string;
   systemQty: number;
   physicalQty: number;
-  diffQty: number; // physicalQty - systemQty
+  diffQty: number;
   notes?: string;
 }
 
 export interface StockOpname {
   id: string;
   opnameNumber: string;
-  opnameDate: string; // YYYY-MM-DD
+  opnameDate: string;
   pic: string;
   items: StockOpnameItem[];
   notes?: string;
@@ -215,6 +252,7 @@ export interface DatabaseState {
   products: Product[];
   departments: Department[];
   customers: Customer[];
+  customerPrices?: CustomerProductPrice[];
   suppliers?: Supplier[];
   pics: PicPerson[];
   paymentMethods: PaymentMethod[];
@@ -254,7 +292,6 @@ export const EXPENSE_CATEGORY_PRESETS: {
   { group: 'pendanaan', category: 'Setoran Modal Tambahan', direction: 'in', impactHint: 'Arus Kas Pendanaan (Masuk) • Menambah Modal (Neraca)' },
 ];
 
-// Computed FIFO & Financial Analytics Types
 export interface FifoLayer {
   batchId: string;
   date: string;
@@ -285,7 +322,7 @@ export interface ProductInventorySummary {
   totalOutQty: number;
   opnameNetQty: number;
   currentQty: number;
-  fifoValue: number; // Nilai barang belum terjual / mandek (Rp)
+  fifoValue: number;
   avgUnitCost: number;
   status: 'HABIS' | 'MENIPIS' | 'AMAN' | 'MINUS';
   layers: FifoLayer[];
@@ -315,7 +352,7 @@ export interface CashFlowReport {
   toDate: string;
   openingCash: number;
   operatingInCustomerPayments: number;
-  operatingOutSupplierPayments: number; // Semua pembayaran belanja stok & pelunasan utang supplier
+  operatingOutSupplierPayments: number;
   operatingOutExpensesByCategory: { category: string; amount: number }[];
   operatingOutExpensesTotal: number;
   netOperatingCash: number;
@@ -331,14 +368,12 @@ export interface CashFlowReport {
 
 export interface BalanceSheetReport {
   asOfDate: string;
-  // Aktiva
   cashAndBank: number;
   accountsReceivable: number;
   inventoryFifoValue: number;
   totalCurrentAssets: number;
   fixedAssets: number;
   totalAssets: number;
-  // Pasiva
   accountsPayable: number;
   totalLiabilities: number;
   paidInCapital: number;
@@ -347,7 +382,6 @@ export interface BalanceSheetReport {
   totalEquity: number;
   totalLiabilitiesAndEquity: number;
   isBalanced: boolean;
-  // P&L summary supporting currentEarnings
   incomeStatement: {
     revenue: number;
     fifoCogs: number;

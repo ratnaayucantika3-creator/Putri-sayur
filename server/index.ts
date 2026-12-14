@@ -13,13 +13,15 @@ import {
   saveDatabase,
 } from './db';
 import {
+  isMasterRole,
   normalizeProductName,
   type DatabaseState,
   type PaymentRecord,
   type StoreProfile,
   type SupplierPaymentRecord,
+  type UserAccount,
 } from '../shared/types';
-import { generateInvoiceNumber } from '../shared/formatters';
+import { generateInvoiceNumber, generateSuratJalanNumber } from '../shared/formatters';
 import {
   checkSupabaseHealth,
   getSupabaseAdmin,
@@ -30,6 +32,11 @@ import {
   authenticateUserInSupabase,
   createCollectionItemInSupabase,
   deleteCollectionItemInSupabase,
+  getCacheDiagnostics,
+  getCachedProfileFromSupabase,
+  getCachedUsers,
+  getStateEtag,
+  getStateVersion,
   HttpApiError,
   invalidateSupabaseCache,
   listCollectionFromSupabase,
@@ -41,6 +48,12 @@ import {
   type CollectionKey,
   type DeleteSnapshot,
 } from './supabaseDb';
+import {
+  getServerRealtimeInfo,
+  onRealtimeDbChange,
+  startServerRealtimeWatcher,
+} from './realtimeWatcher';
+import { hashPassword, maskPasswordHash, verifyPassword } from './passwordHash';
 import {
   getBackupFilePath,
   getTransactionById,
@@ -55,11 +68,15 @@ import {
 
 const app = express();
 
-app.use(cors({ origin: config.corsOrigins }));
+app.use(
+  cors({
+    origin: config.corsOrigins,
+    exposedHeaders: ['ETag', 'X-State-Version', 'X-State-Etag', 'X-Tx-Id', 'X-Realtime-Status'],
+  })
+);
 app.use(express.json({ limit: config.jsonBodyLimit }));
 app.use(requestObservabilityMiddleware);
 
-// Cached Supabase readiness status (auto-rechecked periodically)
 let lastHealth: SupabaseHealthStatus | null = null;
 let lastHealthCheckAt = 0;
 
@@ -68,13 +85,19 @@ async function getActiveSupabase(forceRecheck = false) {
   if (!sb) return null;
 
   const now = Date.now();
-  const staleMs = lastHealth?.dbReady ? 60_000 : 10_000;
+  const staleMs = lastHealth?.dbReady ? 600_000 : 15_000;
   if (forceRecheck || !lastHealth || now - lastHealthCheckAt > staleMs) {
     lastHealth = await checkSupabaseHealth();
     lastHealthCheckAt = now;
   }
 
   return lastHealth.dbReady ? sb : null;
+}
+
+function attachStateVersionHeaders(res: express.Response, scope: 'master' | 'admin' = 'master') {
+  res.setHeader('X-State-Version', String(getStateVersion()));
+  res.setHeader('X-State-Etag', getStateEtag(scope));
+  res.setHeader('X-Realtime-Status', getServerRealtimeInfo().status);
 }
 
 function summarizeRecord(collection: string, rec: Record<string, unknown> | undefined): string {
@@ -91,6 +114,97 @@ function summarizeRecord(collection: string, rec: Record<string, unknown> | unde
     rec.id ||
     '';
   return label ? `${collection}: ${String(label)}` : collection;
+}
+
+function sanitizeUserForClient(u: Record<string, unknown>): Record<string, unknown> {
+  const rawPw = String(u.password || '');
+  return {
+    ...u,
+    password: '',
+    passwordMasked: u.passwordMasked || (rawPw ? maskPasswordHash(rawPw) : 'scrypt$••••'),
+    isActive: u.isActive !== false,
+  };
+}
+
+function sanitizeStateUsers(state: DatabaseState): DatabaseState {
+  return {
+    ...state,
+    users: (state.users || []).map(
+      (u) => sanitizeUserForClient(u as unknown as Record<string, unknown>) as unknown as UserAccount
+    ),
+  };
+}
+
+async function isActorMaster(
+  sb: ReturnType<typeof getSupabaseAdmin>,
+  actorUsername: string | undefined,
+  actorId?: string | undefined
+): Promise<boolean> {
+  const actor = String(actorUsername || '').trim().toLowerCase();
+  const cleanId = String(actorId || '').trim();
+  const hasValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
+  if ((!actor || actor === 'anonymous') && !hasValidUuid) return false;
+
+  if (sb) {
+    const cachedUsers = getCachedUsers();
+    if (cachedUsers) {
+      const byId = hasValidUuid ? cachedUsers.find((u) => u.id === cleanId) : undefined;
+      const byName =
+        actor && actor !== 'anonymous'
+          ? cachedUsers.find((u) => u.username.trim().toLowerCase() === actor)
+          : undefined;
+      const matched = byId || byName;
+      if (matched) return matched.isActive !== false && isMasterRole(matched.role);
+    }
+
+    if (hasValidUuid) {
+      const { data: byIdRow, error: idErr } = await sb
+        .from('app_users')
+        .select('role, is_active')
+        .eq('id', cleanId)
+        .maybeSingle();
+      if (!idErr && byIdRow) {
+        return byIdRow.is_active !== false && isMasterRole(String(byIdRow.role || ''));
+      }
+    }
+
+    if (actor && actor !== 'anonymous') {
+      const { data, error } = await sb
+        .from('app_users')
+        .select('role, is_active')
+        .ilike('username', actor)
+        .maybeSingle();
+      if (!error && data) {
+        return data.is_active !== false && isMasterRole(String(data.role || ''));
+      }
+    }
+    return false;
+  }
+
+  const db = loadDatabase();
+  const users = db.users || [];
+  const byId = cleanId ? users.find((u) => u.id === cleanId) : undefined;
+  const byName =
+    actor && actor !== 'anonymous'
+      ? users.find((u) => u.username.trim().toLowerCase() === actor)
+      : undefined;
+  const user = byId || byName;
+  return Boolean(user && user.isActive !== false && isMasterRole(user.role));
+}
+
+function redactStateForNonMaster(state: DatabaseState): DatabaseState {
+  return {
+    ...state,
+    profile: {
+      ...state.profile,
+      initialCapital: 0,
+    },
+    paymentMethods: (state.paymentMethods || []).map((pm) => ({
+      ...pm,
+      openingBalance: 0,
+    })),
+    expenses: [],
+  };
 }
 
 function handleApiError(
@@ -131,13 +245,11 @@ function handleApiError(
   return res.status(500).json({ error: message });
 }
 
-// Static folder fallback untuk foto lokal
 if (!fs.existsSync(config.uploadsDir)) {
   fs.mkdirSync(config.uploadsDir, { recursive: true });
 }
 app.use('/uploads', express.static(config.uploadsDir));
 
-// Upload foto barang (prioritas Supabase Storage bucket, fallback ke lokal)
 app.post('/api/upload', async (req, res) => {
   const startedAt = performance.now();
   try {
@@ -198,7 +310,6 @@ app.post('/api/upload', async (req, res) => {
   }
 });
 
-// Health & Observability Status
 app.get('/api/health', async (_req, res) => {
   const health = await checkSupabaseHealth();
   lastHealth = health;
@@ -213,6 +324,8 @@ app.get('/api/health', async (_req, res) => {
     storageMode: health.storageReady ? 'supabase-storage' : 'local-uploads',
     atomicRpcEnabled: health.txRpcReady,
     supabase: health,
+    cache: getCacheDiagnostics(),
+    realtime: getServerRealtimeInfo(),
     transactions: {
       activeEntryCount: txStatus.activeEntryCount,
       ledgerSizeMb: txStatus.ledgerSizeMb,
@@ -226,13 +339,83 @@ app.get('/api/health', async (_req, res) => {
   });
 });
 
-// Full state GET
+app.get('/api/public/profile', async (req, res) => {
+  const startedAt = performance.now();
+  const sb = await getActiveSupabase();
+  const storageMode = sb ? 'supabase' : 'local-json';
+  try {
+    const etag = getStateEtag('profile');
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('X-State-Version', String(getStateVersion()));
+    if (req.headers['if-none-match'] === etag) {
+      return res.status(304).end();
+    }
+
+    const rawProfile = sb ? await getCachedProfileFromSupabase(sb) : loadDatabase().profile;
+    const publicProfile: StoreProfile = {
+      ...rawProfile,
+      initialCapital: 0,
+    };
+
+    logger.dbOp({
+      operation: 'GET',
+      collection: 'store_profile.public',
+      storageMode,
+      requestId: req.trace?.requestId,
+      cfRay: req.trace?.cfRay,
+      actor: req.trace?.actor,
+      durationMs: performance.now() - startedAt,
+      status: 200,
+    });
+
+    res.json(publicProfile);
+  } catch (err) {
+    handleApiError(req, res, err, {
+      operation: 'GET',
+      collection: 'store_profile.public',
+      storageMode,
+      startedAt,
+    });
+  }
+});
+
 app.get('/api/state', async (req, res) => {
   const startedAt = performance.now();
   const sb = await getActiveSupabase();
   const storageMode = sb ? 'supabase' : 'local-json';
   try {
-    const state = sb ? await loadStateFromSupabase(sb) : loadDatabase();
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+    if (sb && forceRefresh) {
+      invalidateSupabaseCache('force-refresh');
+    }
+    const actor = req.trace?.actor;
+    const isMaster = await isActorMaster(sb, actor, req.trace?.actorId);
+    const scope: 'master' | 'admin' = isMaster ? 'master' : 'admin';
+    const etag = getStateEtag(scope);
+
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    attachStateVersionHeaders(res, scope);
+
+    if (!forceRefresh && req.headers['if-none-match'] === etag) {
+      logger.dbOp({
+        operation: 'GET',
+        collection: 'database_state',
+        storageMode,
+        requestId: req.trace?.requestId,
+        cfRay: req.trace?.cfRay,
+        actor,
+        durationMs: performance.now() - startedAt,
+        status: 304,
+        meta: { cacheHit: 'etag-304', stateVersion: getStateVersion() },
+      });
+      return res.status(304).end();
+    }
+
+    const rawState = sb ? await loadStateFromSupabase(sb, forceRefresh) : loadDatabase();
+    const safeRaw = sanitizeStateUsers(rawState);
+    const state = isMaster ? safeRaw : redactStateForNonMaster(safeRaw);
 
     logger.dbOp({
       operation: 'GET',
@@ -240,9 +423,10 @@ app.get('/api/state', async (req, res) => {
       storageMode,
       requestId: req.trace?.requestId,
       cfRay: req.trace?.cfRay,
-      actor: req.trace?.actor,
+      actor,
       durationMs: performance.now() - startedAt,
       status: 200,
+      meta: { financeAccess: scope, stateVersion: getStateVersion() },
       dbData: {
         counts: {
           users: state.users?.length || 0,
@@ -275,7 +459,6 @@ app.get('/api/state', async (req, res) => {
   }
 });
 
-// Login authentication (NO hardcoded credentials; purely DB + optional .env bootstrap when DB empty)
 app.post('/api/auth/login', async (req, res) => {
   const startedAt = performance.now();
   const sb = await getActiveSupabase();
@@ -295,9 +478,13 @@ app.post('/api/auth/login', async (req, res) => {
     } else {
       const db = loadDatabase();
       const users = db.users || [];
-      const matched = users.find(
-        (u) => u.username.trim().toLowerCase() === username.toLowerCase() && u.password === password
+      const candidate = users.find(
+        (u) => u.username.trim().toLowerCase() === username.toLowerCase()
       );
+      if (candidate && candidate.isActive === false) {
+        throw new HttpApiError(403, 'Akun Anda telah dinonaktifkan oleh Master.');
+      }
+      const matched = candidate && verifyPassword(password, candidate.password) ? candidate : null;
       if (matched) {
         user = {
           id: matched.id,
@@ -314,9 +501,10 @@ app.post('/api/auth/login', async (req, res) => {
             const newAdmin = {
               id: crypto.randomUUID(),
               username: config.bootstrapAdmin!.username,
-              password: config.bootstrapAdmin!.password,
+              password: hashPassword(config.bootstrapAdmin!.password),
               fullName: config.bootstrapAdmin!.fullName,
               role: config.bootstrapAdmin!.role,
+              isActive: true,
             };
             draft.users = [newAdmin];
             return newAdmin;
@@ -359,7 +547,6 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Reset database to clean empty state (wrapped in a rollbackable transaction!)
 app.post('/api/reset', async (req, res) => {
   const startedAt = performance.now();
   const txId = crypto.randomUUID();
@@ -374,7 +561,6 @@ app.post('/api/reset', async (req, res) => {
     if (sb) {
       beforeState = await loadStateFromSupabase(sb, true);
       const empty = createEmptyDatabaseState();
-      // Preserve existing users so user doesn't lock themselves out
       empty.users = beforeState.users || empty.users;
       await syncDatabaseStateToSupabase(sb, empty, { wipeFirst: true });
       fresh = await loadStateFromSupabase(sb, true);
@@ -420,8 +606,11 @@ app.post('/api/reset', async (req, res) => {
       dbData: { reset: true, rollbackAvailable: true },
     });
 
+    if (!sb) invalidateSupabaseCache('local-reset');
+    const resetMaster = await isActorMaster(sb, actor, req.trace?.actorId);
     res.setHeader('x-tx-id', txId);
-    res.json(fresh);
+    attachStateVersionHeaders(res, resetMaster ? 'master' : 'admin');
+    res.json(sanitizeStateUsers(fresh));
   } catch (err) {
     await recordTransaction(
       {
@@ -447,7 +636,6 @@ app.post('/api/reset', async (req, res) => {
   }
 });
 
-// Profile PUT (transactional + rollbackable)
 app.put('/api/profile', async (req, res) => {
   const startedAt = performance.now();
   const txId = crypto.randomUUID();
@@ -505,7 +693,10 @@ app.put('/api/profile', async (req, res) => {
       dbData: afterProfile,
     });
 
+    if (!sb) invalidateSupabaseCache('local-profile');
+    const profMaster = await isActorMaster(sb, actor, req.trace?.actorId);
     res.setHeader('x-tx-id', txId);
+    attachStateVersionHeaders(res, profMaster ? 'master' : 'admin');
     res.json(afterProfile);
   } catch (err) {
     await recordTransaction(
@@ -534,15 +725,12 @@ app.put('/api/profile', async (req, res) => {
   }
 });
 
-// ============================================================================
-// COLLECTION CRUD ROUTES WITH ATOMIC TRANSACTIONS + OBSERVABILITY LOGGING
-// ============================================================================
-
 const COLLECTIONS: CollectionKey[] = [
   'units',
   'products',
   'departments',
   'customers',
+  'customerPrices',
   'suppliers',
   'users',
   'pics',
@@ -555,16 +743,99 @@ const COLLECTIONS: CollectionKey[] = [
   'opnames',
 ];
 
+async function enforceSingleMasterUserRules(
+  sb: ReturnType<typeof getSupabaseAdmin>,
+  actor: string,
+  actorId: string | undefined,
+  op: 'create' | 'update' | 'delete',
+  targetId?: string,
+  payload?: Record<string, unknown>
+): Promise<void> {
+  const actorIsMaster = await isActorMaster(sb, actor, actorId);
+  if (!actorIsMaster) {
+    throw new HttpApiError(
+      403,
+      'Akses ditolak: Pendaftaran akun karyawan, perubahan password, dan pengelolaan akun hanya boleh dilakukan melalui akun Master.'
+    );
+  }
+
+  const users = (
+    sb ? await listCollectionFromSupabase(sb, 'users') : loadDatabase().users || []
+  ) as Array<{ id: string; role: string; username: string; isActive?: boolean }>;
+  const existingMasters = users.filter((u) => isMasterRole(u.role));
+
+  if (op === 'create') {
+    const requestedRole = String(payload?.role || 'Admin');
+    if (isMasterRole(requestedRole) && existingMasters.length >= 1) {
+      throw new HttpApiError(
+        409,
+        'Hanya diperbolehkan 1 akun Master di sistem! Pendaftaran karyawan baru wajib menggunakan role Admin.'
+      );
+    }
+    if (payload) {
+      payload.role = isMasterRole(requestedRole) ? 'Master' : 'Admin';
+      if (payload.isActive === undefined) payload.isActive = true;
+    }
+  } else if (op === 'update' && targetId) {
+    const target = users.find((u) => u.id === targetId);
+    if (!target) throw new HttpApiError(404, 'Akun pengguna tidak ditemukan.');
+    const targetIsMaster = isMasterRole(target.role);
+    const nextRole = payload?.role !== undefined ? String(payload.role) : target.role;
+
+    if (targetIsMaster && !isMasterRole(nextRole) && existingMasters.length <= 1) {
+      throw new HttpApiError(
+        400,
+        'Akun Master tunggal tidak dapat diturunkan rolenya. Sistem wajib memiliki 1 Master.'
+      );
+    }
+    if (targetIsMaster && payload?.isActive === false) {
+      throw new HttpApiError(
+        400,
+        'Akun Master tunggal tidak dapat dinonaktifkan.'
+      );
+    }
+    if (!targetIsMaster && isMasterRole(nextRole) && existingMasters.length >= 1) {
+      throw new HttpApiError(
+        409,
+        'Hanya diperbolehkan 1 akun Master di sistem! Tidak bisa menjadikan akun lain sebagai Master.'
+      );
+    }
+  } else if (op === 'delete' && targetId) {
+    const target = users.find((u) => u.id === targetId);
+    if (target && isMasterRole(target.role) && existingMasters.length <= 1) {
+      throw new HttpApiError(400, 'Akun Master tunggal tidak boleh dihapus.');
+    }
+  }
+}
+
 function registerCollectionRoutes(key: CollectionKey) {
   const base = `/api/${key}`;
 
-  // GET collection
   app.get(base, async (req, res) => {
     const startedAt = performance.now();
     const sb = await getActiveSupabase();
     const storageMode = sb ? 'supabase' : 'local-json';
     try {
-      const list = sb ? await listCollectionFromSupabase(sb, key) : loadDatabase()[key] || [];
+      if (key === 'expenses') {
+        const master = await isActorMaster(sb, req.trace?.actor, req.trace?.actorId);
+        if (!master) {
+          throw new HttpApiError(403, 'Akses ditolak: Laporan keuangan hanya dapat diakses oleh role Master.');
+        }
+      }
+
+      let list = sb ? await listCollectionFromSupabase(sb, key) : loadDatabase()[key] || [];
+      if (key === 'users') {
+        list = (list as Array<Record<string, unknown>>).map(sanitizeUserForClient);
+      }
+      if (key === 'paymentMethods') {
+        const master = await isActorMaster(sb, req.trace?.actor, req.trace?.actorId);
+        if (!master) {
+          list = (list as Array<Record<string, unknown>>).map((pm) => ({
+            ...pm,
+            openingBalance: 0,
+          }));
+        }
+      }
 
       logger.dbOp({
         operation: 'GET',
@@ -590,7 +861,6 @@ function registerCollectionRoutes(key: CollectionKey) {
     }
   });
 
-  // POST collection (Transactional Create + Audit Log)
   app.post(base, async (req, res) => {
     const startedAt = performance.now();
     const txId = crypto.randomUUID();
@@ -600,6 +870,15 @@ function registerCollectionRoutes(key: CollectionKey) {
     const payload = (req.body || {}) as Record<string, unknown>;
 
     try {
+      if (key === 'expenses' || key === 'paymentMethods') {
+        const master = await isActorMaster(sb, actor, req.trace?.actorId);
+        if (!master) {
+          throw new HttpApiError(403, 'Akses ditolak: Data & laporan keuangan hanya untuk role Master.');
+        }
+      }
+      if (key === 'users') {
+        await enforceSingleMasterUserRules(sb, actor, req.trace?.actorId, 'create', undefined, payload);
+      }
       let created: Record<string, unknown>;
 
       if (sb) {
@@ -637,6 +916,23 @@ function registerCollectionRoutes(key: CollectionKey) {
               nextSeq,
               String(payload.orderDate || '')
             );
+            if (!newItem.deliveryStatus) newItem.deliveryStatus = 'DRAFT';
+            if (newItem.deliveryStatus === 'SHIPPED' && !newItem.suratJalanNumber) {
+              newItem.suratJalanNumber = generateSuratJalanNumber(
+                String(payload.customerName || 'UMUM'),
+                nextSeq,
+                String(payload.deliveryDate || payload.orderDate || '')
+              );
+            }
+          }
+
+          if (key === 'users') {
+            const rawPw = String(payload.password || '').trim();
+            if (!rawPw) {
+              throw new HttpApiError(400, 'Password wajib diisi saat mendaftarkan akun baru.');
+            }
+            newItem.password = hashPassword(rawPw);
+            newItem.isActive = payload.isActive !== false;
           }
 
           list.push(newItem as { id: string; [k: string]: unknown });
@@ -680,8 +976,11 @@ function registerCollectionRoutes(key: CollectionKey) {
         dbData: created,
       });
 
+      if (!sb) invalidateSupabaseCache(`local-create:${key}`);
+      const actorIsMaster = await isActorMaster(sb, actor, req.trace?.actorId);
       res.setHeader('x-tx-id', txId);
-      res.status(201).json(created);
+      attachStateVersionHeaders(res, actorIsMaster ? 'master' : 'admin');
+      res.status(201).json(key === 'users' ? sanitizeUserForClient(created) : created);
     } catch (err) {
       await recordTransaction(
         {
@@ -708,7 +1007,6 @@ function registerCollectionRoutes(key: CollectionKey) {
     }
   });
 
-  // PUT collection/:id (Transactional Update + Before/After Snapshot)
   app.put(`${base}/:id`, async (req, res) => {
     const startedAt = performance.now();
     const txId = crypto.randomUUID();
@@ -719,6 +1017,16 @@ function registerCollectionRoutes(key: CollectionKey) {
     const payload = (req.body || {}) as Record<string, unknown>;
 
     try {
+      if (key === 'expenses' || key === 'paymentMethods') {
+        const master = await isActorMaster(sb, actor, req.trace?.actorId);
+        if (!master) {
+          throw new HttpApiError(403, 'Akses ditolak: Data & laporan keuangan hanya untuk role Master.');
+        }
+      }
+      if (key === 'users') {
+        await enforceSingleMasterUserRules(sb, actor, req.trace?.actorId, 'update', id, payload);
+      }
+
       let beforeRec: Record<string, unknown>;
       let afterRec: Record<string, unknown>;
 
@@ -751,7 +1059,15 @@ function registerCollectionRoutes(key: CollectionKey) {
           }
 
           const prev = structuredClone(list[idx]);
-          const updated = { ...list[idx], ...payload, id };
+          const nextPayload = { ...payload };
+          if (key === 'users') {
+            if (typeof nextPayload.password === 'string' && nextPayload.password.trim().length > 0) {
+              nextPayload.password = hashPassword(nextPayload.password.trim());
+            } else {
+              delete nextPayload.password;
+            }
+          }
+          const updated = { ...list[idx], ...nextPayload, id };
           list[idx] = updated;
 
           if (key === 'orders') {
@@ -759,6 +1075,13 @@ function registerCollectionRoutes(key: CollectionKey) {
             const seq = ord.invoiceSeq || idx + 1;
             ord.invoiceSeq = seq;
             ord.invoiceNumber = generateInvoiceNumber(ord.customerName, seq, ord.orderDate);
+            if (ord.deliveryStatus === 'SHIPPED' && !ord.suratJalanNumber) {
+              ord.suratJalanNumber = generateSuratJalanNumber(
+                ord.customerName,
+                seq,
+                ord.deliveryDate || ord.orderDate
+              );
+            }
             for (const pay of draft.payments) {
               if (pay.orderId === ord.id) {
                 pay.noPr = ord.noPr;
@@ -819,8 +1142,11 @@ function registerCollectionRoutes(key: CollectionKey) {
         dbData: { before: beforeRec, after: afterRec },
       });
 
+      if (!sb) invalidateSupabaseCache(`local-update:${key}`);
+      const actorIsMaster = await isActorMaster(sb, actor, req.trace?.actorId);
       res.setHeader('x-tx-id', txId);
-      res.json(afterRec);
+      attachStateVersionHeaders(res, actorIsMaster ? 'master' : 'admin');
+      res.json(key === 'users' ? sanitizeUserForClient(afterRec) : afterRec);
     } catch (err) {
       await recordTransaction(
         {
@@ -849,7 +1175,6 @@ function registerCollectionRoutes(key: CollectionKey) {
     }
   });
 
-  // DELETE collection/:id (Transactional Delete + Full Cascade Snapshot for Rollback!)
   app.delete(`${base}/:id`, async (req, res) => {
     const startedAt = performance.now();
     const txId = crypto.randomUUID();
@@ -859,6 +1184,16 @@ function registerCollectionRoutes(key: CollectionKey) {
     const actor = req.trace?.actor || 'anonymous';
 
     try {
+      if (key === 'expenses' || key === 'paymentMethods') {
+        const master = await isActorMaster(sb, actor, req.trace?.actorId);
+        if (!master) {
+          throw new HttpApiError(403, 'Akses ditolak: Data & laporan keuangan hanya untuk role Master.');
+        }
+      }
+      if (key === 'users') {
+        await enforceSingleMasterUserRules(sb, actor, req.trace?.actorId, 'delete', id);
+      }
+
       let snapshot: DeleteSnapshot;
 
       if (sb) {
@@ -939,8 +1274,15 @@ function registerCollectionRoutes(key: CollectionKey) {
         dbData: snapshot,
       });
 
+      if (!sb) invalidateSupabaseCache(`local-delete:${key}`);
+      const actorIsMaster = await isActorMaster(sb, actor, req.trace?.actorId);
       res.setHeader('x-tx-id', txId);
-      res.json({ deleted: true, txId, item: snapshot.record });
+      attachStateVersionHeaders(res, actorIsMaster ? 'master' : 'admin');
+      res.json({
+        deleted: true,
+        txId,
+        item: key === 'users' ? sanitizeUserForClient(snapshot.record) : snapshot.record,
+      });
     } catch (err) {
       await recordTransaction(
         {
@@ -970,10 +1312,6 @@ function registerCollectionRoutes(key: CollectionKey) {
 }
 
 COLLECTIONS.forEach(registerCollectionRoutes);
-
-// ============================================================================
-// TRANSACTION LEDGER, ROLLBACK & AUTO-BACKUP API ENDPOINTS
-// ============================================================================
 
 app.get('/api/transactions/status', (_req, res) => {
   res.json(getTransactionSystemStatus());
@@ -1218,7 +1556,10 @@ app.post('/api/transactions/:txId/rollback', async (req, res) => {
       meta: { rolledBackTargetTxId: targetTxId, originalAction: target.action },
     });
 
+    if (!sb) invalidateSupabaseCache('local-rollback');
+    const rbMaster = await isActorMaster(sb, actor, req.trace?.actorId);
     res.setHeader('x-tx-id', rollbackTxId);
+    attachStateVersionHeaders(res, rbMaster ? 'master' : 'admin');
     res.json({
       ok: true,
       rollbackTx: rollbackEntry,
@@ -1236,7 +1577,6 @@ app.post('/api/transactions/:txId/rollback', async (req, res) => {
   }
 });
 
-// Global Express Error Handler
 app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
   logger.error('http.unhandled_error', err, {
     requestId: req.trace?.requestId,
@@ -1247,7 +1587,6 @@ app.use((err: unknown, req: express.Request, res: express.Response, _next: expre
   res.status(500).json({ error: err instanceof Error ? err.message : 'Unexpected server error' });
 });
 
-// Serve built SPA in production
 const distDir = path.resolve(process.cwd(), 'dist');
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir));
@@ -1266,6 +1605,11 @@ process.on('uncaughtException', (err) => {
 
 app.listen(config.port, config.host, async () => {
   startBackupScheduler();
+
+  onRealtimeDbChange((evt) => {
+    invalidateSupabaseCache(`realtime:${evt.table}:${evt.eventType}`);
+  });
+  startServerRealtimeWatcher();
 
   const health = await checkSupabaseHealth();
   lastHealth = health;

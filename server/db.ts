@@ -41,6 +41,7 @@ export function createEmptyDatabaseState(): DatabaseState {
     products: [],
     departments: [],
     customers: [],
+    customerPrices: [],
     suppliers: [],
     pics: [],
     paymentMethods: [],
@@ -80,6 +81,7 @@ export function loadDatabase(): DatabaseState {
     const parsed = JSON.parse(raw) as DatabaseState;
     if (!parsed.supplierPayments) parsed.supplierPayments = [];
     if (!parsed.suppliers) parsed.suppliers = [];
+    if (!parsed.customerPrices) parsed.customerPrices = [];
     if (!parsed.users) parsed.users = [];
     cachedLocalDb = parsed;
     cachedMtimeMs = stat.mtimeMs;
@@ -102,9 +104,6 @@ export function saveDatabase(db: DatabaseState): void {
   cachedMtimeMs = stat.mtimeMs;
 }
 
-// Serialized ACID-like transaction wrapper for local JSON storage:
-// Takes a deep snapshot before mutation, guarantees sequential execution via mutex,
-// and atomically rolls back if any error is thrown mid-transaction.
 let writeQueue: Promise<unknown> = Promise.resolve();
 
 export async function runLocalTransaction<T>(
@@ -128,7 +127,6 @@ export async function runLocalTransaction<T>(
       saveDatabase(working);
       resolveOuter({ result, before, after: working });
     } catch (err) {
-      // Atomic rollback: restore cache/disk to exact pre-transaction snapshot
       cachedLocalDb = structuredClone(before);
       rejectOuter(err);
     }

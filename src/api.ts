@@ -5,12 +5,14 @@ import type {
   TransactionLogEntry,
   TransactionSystemStatus,
 } from '../shared/types';
+import { markLocalMutation } from './lib/realtimeSync';
 
 export type CollectionKey =
   | 'units'
   | 'products'
   | 'departments'
   | 'customers'
+  | 'customerPrices'
   | 'suppliers'
   | 'users'
   | 'pics'
@@ -25,27 +27,52 @@ export type CollectionKey =
 const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '').replace(/\/+$/, '');
 const AUTH_STORAGE_KEY = 'segarledger_auth_user';
 
-function getCurrentActor(): string {
+let lastStateEtag: string | null = null;
+let lastProfileEtag: string | null = null;
+let lastTxId: string | undefined = undefined;
+
+function getCurrentActorHeaders(): Record<string, string> {
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-    if (!raw) return 'anonymous';
-    const parsed = JSON.parse(raw) as { username?: string };
-    return parsed?.username || 'anonymous';
+    if (!raw) return { 'x-actor': 'anonymous' };
+    const parsed = JSON.parse(raw) as { id?: string; username?: string };
+    const headers: Record<string, string> = {
+      'x-actor': parsed?.username || 'anonymous',
+    };
+    if (parsed?.id) headers['x-actor-id'] = parsed.id;
+    return headers;
   } catch {
-    return 'anonymous';
+    return { 'x-actor': 'anonymous' };
+  }
+}
+
+function captureSyncHeaders(res: Response) {
+  const tx = res.headers.get('x-tx-id');
+  if (tx) lastTxId = tx;
+  const nextEtag = res.headers.get('x-state-etag') || res.headers.get('etag');
+  if (nextEtag && !nextEtag.includes('-profile')) {
+    lastStateEtag = nextEtag;
   }
 }
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const method = (options?.method || 'GET').toUpperCase();
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  if (isMutation) {
+    lastTxId = undefined;
+    markLocalMutation();
+  }
+
   const fullUrl = `${API_BASE}${url}`;
   const res = await fetch(fullUrl, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
-      'x-actor': getCurrentActor(),
+      ...getCurrentActorHeaders(),
       ...(options?.headers || {}),
     },
   });
+
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -57,11 +84,61 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
+
+  captureSyncHeaders(res);
   return res.json() as Promise<T>;
 }
 
 export const api = {
-  getState: () => request<DatabaseState>('/api/state'),
+  getLastTxId: () => lastTxId,
+  resetSyncCache: () => {
+    lastStateEtag = null;
+    lastProfileEtag = null;
+  },
+
+  getPublicProfile: async (opts?: { force?: boolean }): Promise<{ changed: boolean; data: StoreProfile | null }> => {
+    const headers: Record<string, string> = { ...getCurrentActorHeaders() };
+    if (!opts?.force && lastProfileEtag) {
+      headers['If-None-Match'] = lastProfileEtag;
+    }
+    const res = await fetch(`${API_BASE}/api/public/profile`, { headers });
+    if (res.status === 304) {
+      return { changed: false, data: null };
+    }
+    if (!res.ok) {
+      throw new Error(`Gagal memuat profil toko (${res.status})`);
+    }
+    const etag = res.headers.get('etag');
+    if (etag) lastProfileEtag = etag;
+    const data = (await res.json()) as StoreProfile;
+    return { changed: true, data };
+  },
+
+  getState: async (opts?: { force?: boolean }): Promise<{ changed: boolean; data: DatabaseState | null }> => {
+    const headers: Record<string, string> = { ...getCurrentActorHeaders() };
+    if (!opts?.force && lastStateEtag) {
+      headers['If-None-Match'] = lastStateEtag;
+    }
+    const url = opts?.force ? `${API_BASE}/api/state?force=1` : `${API_BASE}/api/state`;
+    const res = await fetch(url, { headers });
+    if (res.status === 304) {
+      return { changed: false, data: null };
+    }
+    if (!res.ok) {
+      let msg = `Gagal memuat data (${res.status})`;
+      try {
+        const json = await res.json();
+        if (json?.error) msg = json.error;
+      } catch {
+      }
+      throw new Error(msg);
+    }
+    const etag = res.headers.get('etag');
+    if (etag) lastStateEtag = etag;
+    const data = (await res.json()) as DatabaseState;
+    return { changed: true, data };
+  },
+
   login: (username: string, password: string) =>
     request<{ ok: boolean; user: { id: string; username: string; fullName: string; role: string } }>(
       '/api/auth/login',

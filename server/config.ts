@@ -105,12 +105,7 @@ export function loadConfig(): AppConfig {
       serviceKey,
       anonKey,
       bucket,
-      isConfigured: Boolean(
-        supabaseUrl &&
-          serviceKey &&
-          !supabaseUrl.includes('YOUR_PROJECT_REF') &&
-          !serviceKey.includes('YOUR_SUPABASE')
-      ),
+      isConfigured: Boolean(/^https?:\/\//i.test(supabaseUrl) && serviceKey.length > 0),
     },
     db: {
       cacheTtlMs: parseNum(process.env.DB_CACHE_TTL_MS, 3000, 0),
@@ -134,7 +129,7 @@ export function loadConfig(): AppConfig {
             username: bootUser,
             password: bootPass,
             fullName: process.env.BOOTSTRAP_ADMIN_NAME?.trim() || bootUser,
-            role: process.env.BOOTSTRAP_ADMIN_ROLE?.trim() || 'Administrator',
+            role: process.env.BOOTSTRAP_ADMIN_ROLE?.trim() || 'Master',
           }
         : null,
   };

@@ -4,6 +4,7 @@ import {
   Trash2,
   Leaf,
   Apple,
+  Package,
   CreditCard,
   CheckCircle2,
   AlertTriangle,
@@ -18,14 +19,16 @@ import {
   SectionHeader,
 } from '../components/ui';
 import { CurrencyInput } from '../components/CurrencyInput';
+import { DecimalInput } from '../components/DecimalInput';
 import { SearchableSelect, type SelectOption } from '../components/SearchableSelect';
-import type {
-  DatabaseState,
-  ProductCategory,
-  PurchaseLineItem,
-  PurchasePaymentSummary,
-  StockPurchase,
-  SupplierPaymentRecord,
+import {
+  PRODUCT_CATEGORY_PRESETS,
+  type DatabaseState,
+  type ProductCategory,
+  type PurchaseLineItem,
+  type PurchasePaymentSummary,
+  type StockPurchase,
+  type SupplierPaymentRecord,
 } from '../../shared/types';
 import {
   formatDateID,
@@ -114,35 +117,37 @@ export function PurchasesPage({
   const [spNotes, setSpNotes] = useState('');
   const [savingPay, setSavingPay] = useState(false);
 
-  const productsByCategory = useMemo(
-    () => ({
-      Sayur: db.products.filter((p) => p.category === 'Sayur'),
-      Buah: db.products.filter((p) => p.category === 'Buah'),
-    }),
-    [db.products]
-  );
+  const allCategories = useMemo(() => {
+    const set = new Set<string>(PRODUCT_CATEGORY_PRESETS);
+    db.products.forEach((p) => p.category && set.add(p.category));
+    return Array.from(set);
+  }, [db.products]);
 
-  const productOptionsByCat = useMemo<Record<ProductCategory, SelectOption[]>>(
-    () => ({
-      Sayur: productsByCategory.Sayur.map((p) => ({
+  const productsByCategory = useMemo(() => {
+    const map: Record<string, typeof db.products> = {};
+    for (const c of allCategories) map[c] = [];
+    for (const p of db.products) {
+      const cat = p.category || 'Lainnya';
+      if (!map[cat]) map[cat] = [];
+      map[cat].push(p);
+    }
+    return map;
+  }, [db.products, allCategories]);
+
+  const productOptionsByCat = useMemo(() => {
+    const res: Record<string, SelectOption[]> = {};
+    for (const [cat, prods] of Object.entries(productsByCategory)) {
+      res[cat] = prods.map((p) => ({
         value: p.id,
         label: p.name,
         badge: p.unit,
         sublabel: `${p.code} • Est. Beli ${formatRupiah(p.referenceBuyPrice)}/${p.unit}`,
         imageUrl: p.imageUrl,
-        searchText: `${p.code} ${p.name} ${p.unit}`,
-      })),
-      Buah: productsByCategory.Buah.map((p) => ({
-        value: p.id,
-        label: p.name,
-        badge: p.unit,
-        sublabel: `${p.code} • Est. Beli ${formatRupiah(p.referenceBuyPrice)}/${p.unit}`,
-        imageUrl: p.imageUrl,
-        searchText: `${p.code} ${p.name} ${p.unit}`,
-      })),
-    }),
-    [productsByCategory]
-  );
+        searchText: `${p.code} ${p.name} ${p.unit} ${p.category}`,
+      }));
+    }
+    return res;
+  }, [productsByCategory]);
 
   const purchaseSelectOptions = useMemo<SelectOption[]>(
     () =>
@@ -194,10 +199,15 @@ export function PurchasesPage({
     { value: 'LUNAS', label: 'Lunas' },
   ];
 
-  const categoryOptions: SelectOption[] = [
-    { value: 'Sayur', label: 'Sayur' },
-    { value: 'Buah', label: 'Buah' },
-  ];
+  const categoryOptions = useMemo<SelectOption[]>(
+    () => allCategories.map((c) => ({ value: c, label: c })),
+    [allCategories]
+  );
+
+  const unitOptions = useMemo<SelectOption[]>(
+    () => db.units.map((u) => ({ value: u.name, label: u.name, sublabel: u.description })),
+    [db.units]
+  );
 
   const nextPurchaseNumber = () => {
     const ym = todayISO().slice(0, 7).replace('-', '');
@@ -209,32 +219,28 @@ export function PurchasesPage({
     return `BYR-SUP-${ym}-${String((db.supplierPayments || []).length + 1).padStart(3, '0')}`;
   };
 
-  const makeLine = (cat: ProductCategory = 'Sayur'): EditablePurchaseLine => {
-    const first = productsByCategory[cat][0];
-    return {
-      id: generateId('pi'),
-      category: cat,
-      productId: first?.id || '',
-      unit: first?.unit || 'Kg',
-      qty: 10,
-      buyPrice: first?.referenceBuyPrice || 0,
-    };
-  };
+  const makeLine = (cat: ProductCategory): EditablePurchaseLine => ({
+    id: generateId('pi'),
+    category: cat,
+    productId: '',
+    unit: '',
+    qty: 0,
+    buyPrice: 0,
+  });
 
   const openCreatePurchase = () => {
     setEditing(null);
     setInvoiceNumber(nextPurchaseNumber());
     setPurchaseDate(todayISO());
     setDueDate('');
-    const firstSup = (db.suppliers || [])[0];
-    setSupplierName(firstSup?.name || '');
-    setSupplierAddress(firstSup?.address || '');
-    setPaymentMethod(db.paymentMethods[0]?.name || 'Tunai (Cash)');
+    setSupplierName('');
+    setSupplierAddress('');
+    setPaymentMethod(db.paymentMethods[0]?.name || '');
     setIsCredit(false);
     setPayImmediately(true);
     setPic(db.pics[0]?.name || '');
     setNotes('');
-    setLines([makeLine('Sayur')]);
+    setLines([]);
     setFormOpen(true);
   };
 
@@ -277,11 +283,10 @@ export function PurchasesPage({
       prev.map((row, i) => {
         if (i !== idx) return row;
         const next = { ...row, ...patch };
-        if (patch.category && patch.category !== row.category) {
-          const first = productsByCategory[patch.category][0];
-          next.productId = first?.id || '';
-          next.unit = first?.unit || 'Kg';
-          next.buyPrice = first?.referenceBuyPrice || 0;
+        if (patch.category !== undefined && patch.category !== row.category) {
+          next.productId = '';
+          next.unit = '';
+          next.buyPrice = 0;
         }
         if (patch.productId && patch.productId !== row.productId) {
           const prod = db.products.find((p) => p.id === patch.productId);
@@ -349,7 +354,6 @@ export function PurchasesPage({
     }
   };
 
-  // Nominal bayar supplier DEFAULT = 0 & tidak boleh melebihi sisa utang!
   const openCreateSupplierPay = (targetPurchaseId?: string) => {
     setEditingPay(null);
     const chosen =
@@ -361,7 +365,7 @@ export function PurchasesPage({
     setSpVoucher(nextSupplierVoucher());
     setSpDate(todayISO());
     setSpAmount(0);
-    setSpMethod(nonCreditMethods[0]?.name || 'Transfer Bank BCA');
+    setSpMethod(nonCreditMethods[0]?.name || '');
     setSpPic(db.pics[0]?.name || '');
     setSpRefNo('');
     setSpNotes('');
@@ -475,7 +479,7 @@ export function PurchasesPage({
       <SectionHeader
         title={
           viewMode === 'belanja'
-            ? 'Belanja Stok Gudang (Kulakan)'
+            ? 'Belanja Stok Gudang'
             : 'Riwayat Pembayaran & Pelunasan Utang Supplier'
         }
         subtitle={
@@ -487,14 +491,14 @@ export function PurchasesPage({
           <>
             <button
               onClick={() => openCreateSupplierPay()}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl border border-[#F0D5BC] bg-[#FBF0E6] text-[#9A4D1A] hover:bg-[#f6e3d0] cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl border border-[#FDE68A] bg-[#FFFBEB] text-[#B45309] hover:bg-[#f6e3d0] cursor-pointer"
             >
               <CreditCard className="w-4 h-4" />
               Bayar Utang Supplier
             </button>
             <button
               onClick={openCreatePurchase}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               Input Belanja Stok
@@ -503,36 +507,34 @@ export function PurchasesPage({
         }
       />
 
-      {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="bg-white rounded-xl border border-[#E2DCD2] p-4">
-          <p className="text-[11px] font-semibold text-[#6C665E] uppercase">
-            Total Belanja Stok (Kulakan)
+        <div className="bg-white rounded-xl border border-[#E2E8F0] p-4">
+          <p className="text-[11px] font-semibold text-[#64748B] uppercase">
+            Total Belanja Stok
           </p>
-          <p className="text-xl font-mono font-bold text-[#181715] tabular-nums mt-1">
+          <p className="text-xl font-mono font-bold text-[#0F172A] tabular-nums mt-1">
             {formatRupiah(totalBelanjaAll)}
           </p>
         </div>
-        <div className="bg-[#E8F0EA] rounded-xl border border-[#CBE0D1] p-4">
-          <p className="text-[11px] font-semibold text-[#234B31] uppercase">
+        <div className="bg-[#ECFDF5] rounded-xl border border-[#A7F3D0] p-4">
+          <p className="text-[11px] font-semibold text-[#047857] uppercase">
             Sudah Dibayar ke Supplier
           </p>
-          <p className="text-xl font-mono font-bold text-[#234B31] tabular-nums mt-1">
+          <p className="text-xl font-mono font-bold text-[#047857] tabular-nums mt-1">
             {formatRupiah(totalTerbayarSupplier)}
           </p>
         </div>
-        <div className="bg-[#FCECEC] rounded-xl border border-[#F2C9C9] p-4">
-          <p className="text-[11px] font-semibold text-[#9E2A2B] uppercase">
+        <div className="bg-[#FEF2F2] rounded-xl border border-[#FECACA] p-4">
+          <p className="text-[11px] font-semibold text-[#DC2626] uppercase">
             Total Sisa Utang Supplier
           </p>
-          <p className="text-xl font-mono font-bold text-[#9E2A2B] tabular-nums mt-1">
+          <p className="text-xl font-mono font-bold text-[#DC2626] tabular-nums mt-1">
             {formatRupiah(totalUtangSupplier)}
           </p>
         </div>
       </div>
 
-      {/* Filter Bar */}
-      <div className="bg-white rounded-2xl border border-[#E2DCD2] p-4 flex flex-wrap items-center gap-3">
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-4 flex flex-wrap items-center gap-3">
         <SearchInput
           value={search}
           onChange={setSearch}
@@ -557,9 +559,8 @@ export function PurchasesPage({
         />
       </div>
 
-      {/* View 1: Daftar Belanja & Sisa Utang */}
       {viewMode === 'belanja' && (
-        <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
           {filteredPurchases.length === 0 ? (
             <EmptyState
               title="Belum ada data belanja stok"
@@ -569,7 +570,7 @@ export function PurchasesPage({
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-3 px-4 text-left">Tanggal</th>
                     <th className="py-3 px-4 text-left">No. Nota Beli</th>
                     <th className="py-3 px-4 text-left">Supplier / Lapak</th>
@@ -580,38 +581,38 @@ export function PurchasesPage({
                     <th className="py-3 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
+                <tbody className="divide-y divide-[#F1F5F9]">
                   {filteredPurchases.map((s) => (
-                    <tr key={s.purchase.id} className="hover:bg-[#FAF8F4]">
-                      <td className="py-3 px-4 whitespace-nowrap text-[#6C665E]">
+                    <tr key={s.purchase.id} className="hover:bg-[#F8FAFC]">
+                      <td className="py-3 px-4 whitespace-nowrap text-[#64748B]">
                         <p>{formatDateID(s.purchase.purchaseDate)}</p>
                         {s.purchase.dueDate && s.remainingDebt > 0 && (
-                          <p className="text-[11px] text-[#9E2A2B] font-semibold">
+                          <p className="text-[11px] text-[#DC2626] font-semibold">
                             JT: {formatDateID(s.purchase.dueDate)}
                           </p>
                         )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <p className="font-mono font-bold text-[#181715]">
+                        <p className="font-mono font-bold text-[#0F172A]">
                           {s.purchase.invoiceNumber}
                         </p>
-                        <p className="text-xs text-[#6C665E]">
+                        <p className="text-xs text-[#64748B]">
                           {s.purchase.items.length} item • PIC: {s.purchase.pic}
                         </p>
                       </td>
-                      <td className="py-3 px-4 font-medium text-[#181715]">
+                      <td className="py-3 px-4 font-medium text-[#0F172A]">
                         {s.purchase.supplierName}
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                         {formatRupiah(s.purchase.totalAmount)}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-semibold text-[#2C553A] tabular-nums whitespace-nowrap">
+                      <td className="py-3 px-4 text-right font-mono font-semibold text-[#059669] tabular-nums whitespace-nowrap">
                         {formatRupiah(s.paidAmount)}
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                         <span
                           className={
-                            s.remainingDebt === 0 ? 'text-[#2C553A]' : 'text-[#9E2A2B]'
+                            s.remainingDebt === 0 ? 'text-[#059669]' : 'text-[#DC2626]'
                           }
                         >
                           {formatRupiah(s.remainingDebt)}
@@ -631,14 +632,14 @@ export function PurchasesPage({
                             s.remainingDebt > 0 ? (
                               <button
                                 onClick={() => openCreateSupplierPay(s.purchase.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#FBF0E6] text-[#9A4D1A] border border-[#F0D5BC] hover:bg-[#f6e3d0] cursor-pointer mr-1"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A] hover:bg-[#f6e3d0] cursor-pointer mr-1"
                                 title="Bayar Utang Nota Ini"
                               >
                                 <CreditCard className="w-3.5 h-3.5" /> Bayar
                               </button>
                             ) : (
                               <span
-                                className="inline-flex items-center text-[#2C553A] mr-1"
+                                className="inline-flex items-center text-[#059669] mr-1"
                                 title="Sudah Lunas"
                               >
                                 <CheckCircle2 className="w-4 h-4" />
@@ -656,9 +657,8 @@ export function PurchasesPage({
         </div>
       )}
 
-      {/* View 2: Riwayat Pembayaran ke Supplier */}
       {viewMode === 'bayar_supplier' && (
-        <div className="bg-white rounded-2xl border border-[#E2DCD2] overflow-hidden">
+        <div className="bg-white rounded-2xl border border-[#E2E8F0] overflow-hidden">
           {filteredSupplierPayments.length === 0 ? (
             <EmptyState
               title="Belum ada pembayaran ke supplier"
@@ -668,7 +668,7 @@ export function PurchasesPage({
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-3 px-4 text-left">Tanggal Bayar</th>
                     <th className="py-3 px-4 text-left">No. Bukti Bayar</th>
                     <th className="py-3 px-4 text-left">Nota Beli / Supplier</th>
@@ -678,24 +678,24 @@ export function PurchasesPage({
                     <th className="py-3 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
+                <tbody className="divide-y divide-[#F1F5F9]">
                   {filteredSupplierPayments.map((sp) => (
-                    <tr key={sp.id} className="hover:bg-[#FAF8F4]">
-                      <td className="py-3 px-4 whitespace-nowrap text-[#6C665E]">
+                    <tr key={sp.id} className="hover:bg-[#F8FAFC]">
+                      <td className="py-3 px-4 whitespace-nowrap text-[#64748B]">
                         {formatDateID(sp.paymentDate)}
                       </td>
-                      <td className="py-3 px-4 font-mono font-bold text-[#181715] whitespace-nowrap">
+                      <td className="py-3 px-4 font-mono font-bold text-[#0F172A] whitespace-nowrap">
                         {sp.voucherNumber}
                       </td>
                       <td className="py-3 px-4">
-                        <p className="font-mono font-semibold text-[#2C553A]">{sp.invoiceNumber}</p>
-                        <p className="text-xs text-[#6C665E]">{sp.supplierName}</p>
+                        <p className="font-mono font-semibold text-[#059669]">{sp.invoiceNumber}</p>
+                        <p className="text-xs text-[#64748B]">{sp.supplierName}</p>
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <Badge color="blue">{sp.paymentMethod}</Badge>
                       </td>
-                      <td className="py-3 px-4 text-[#47423B] whitespace-nowrap">{sp.pic}</td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-[#9E2A2B] tabular-nums whitespace-nowrap">
+                      <td className="py-3 px-4 text-[#334155] whitespace-nowrap">{sp.pic}</td>
+                      <td className="py-3 px-4 text-right font-mono font-bold text-[#DC2626] tabular-nums whitespace-nowrap">
                         - {formatRupiah(sp.amount)}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -714,7 +714,6 @@ export function PurchasesPage({
         </div>
       )}
 
-      {/* Modal Form Belanja Stok */}
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
@@ -728,7 +727,7 @@ export function PurchasesPage({
             <button
               type="button"
               onClick={() => setFormOpen(false)}
-              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#DCD5C9] text-[#47423B] hover:bg-[#ECE7DE] cursor-pointer"
+              className="px-4 py-2 text-sm font-medium rounded-xl border border-[#CBD5E1] text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
             >
               Batal
             </button>
@@ -736,7 +735,7 @@ export function PurchasesPage({
               type="submit"
               form="purchase-form"
               disabled={saving}
-              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] cursor-pointer"
+              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
             >
               {saving ? 'Menyimpan...' : 'Simpan Belanja Stok'}
             </button>
@@ -744,11 +743,11 @@ export function PurchasesPage({
         }
       >
         <form id="purchase-form" onSubmit={handleSavePurchase} className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#F9F7F3] p-4 rounded-xl border border-[#E2DCD2]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#F8FAFC] p-4 rounded-xl border border-[#E2E8F0]">
             <div>
-              <label className="flex items-center justify-between text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
                 <span>No. Nota / Faktur Beli *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E8F0EA] text-[#234B31] text-[9px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
                   AUTO
                 </span>
               </label>
@@ -760,7 +759,7 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Tanggal Belanja *
               </label>
               <input
@@ -768,11 +767,11 @@ export function PurchasesPage({
                 required
                 value={purchaseDate}
                 onChange={(e) => setPurchaseDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9] bg-white"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Nama Supplier / Lapak *
               </label>
               <SearchableSelect
@@ -788,7 +787,7 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Payment Method *
               </label>
               <SearchableSelect
@@ -799,7 +798,7 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 PIC Input *
               </label>
               <SearchableSelect
@@ -810,19 +809,19 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Jatuh Tempo (Jika Utang)
               </label>
               <input
                 type="date"
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9] bg-white"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
             {!editing && !isCredit && (
               <div className="sm:col-span-2 lg:col-span-3">
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#234B31] bg-[#E8F0EA] border border-[#CBE0D1] px-3 py-2 rounded-xl cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#047857] bg-[#ECFDF5] border border-[#A7F3D0] px-3 py-2 rounded-xl cursor-pointer">
                   <input
                     type="checkbox"
                     checked={payImmediately}
@@ -836,141 +835,172 @@ export function PurchasesPage({
             {supplierAddress && (
               <div className="sm:col-span-2 lg:col-span-3 px-3.5 py-2.5 rounded-xl border field-auto text-xs flex items-center justify-between gap-2">
                 <div>
-                  <span className="font-bold text-[#2C553A]">Alamat Supplier: </span>
+                  <span className="font-bold text-[#059669]">Alamat Supplier: </span>
                   {supplierAddress}
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#BFD7C6] text-[#234B31] text-[10px] font-bold shrink-0">
+                <span className="px-2 py-0.5 rounded-full bg-white/80 border border-[#A7F3D0] text-[#047857] text-[10px] font-bold shrink-0">
                   AUTO
                 </span>
               </div>
             )}
             <div className="sm:col-span-2 lg:col-span-3">
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">Catatan</label>
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">Catatan</label>
               <input
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Keterangan belanja / termin tempo..."
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9] bg-white"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
           </div>
 
-          {/* Line items */}
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h4 className="text-sm font-bold text-[#181715]">Rincian Sayur & Buah Dibeli</h4>
-              <div className="flex gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-bold text-[#0F172A]">Rincian Barang Dibeli</h4>
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => setLines((prev) => [...prev, makeLine('Sayur')])}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#E8F0EA] text-[#234B31] border border-[#CBE0D1] hover:bg-[#dce9df] cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0] hover:bg-[#D1FAE5] cursor-pointer"
                 >
                   <Leaf className="w-3.5 h-3.5" /> + Sayur
                 </button>
                 <button
                   type="button"
                   onClick={() => setLines((prev) => [...prev, makeLine('Buah')])}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#FBF0E6] text-[#9A4D1A] border border-[#F0D5BC] hover:bg-[#f6e3d0] cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A] hover:bg-[#f6e3d0] cursor-pointer"
                 >
                   <Apple className="w-3.5 h-3.5" /> + Buah
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLines((prev) => [...prev, makeLine('Lainnya')])}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] hover:bg-[#e1e9f0] cursor-pointer"
+                >
+                  <Package className="w-3.5 h-3.5" /> + Lainnya
                 </button>
               </div>
             </div>
 
-            <div className="border border-[#E2DCD2] rounded-xl overflow-visible">
+            <div className="border border-[#E2E8F0] rounded-xl overflow-visible">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-2.5 px-2.5 text-left w-28">Kategori</th>
                     <th className="py-2.5 px-2.5 text-left min-w-[230px]">Nama Barang (Cari Cepat)</th>
                     <th className="py-2.5 px-2.5 text-right w-24">Qty Masuk</th>
-                    <th className="py-2.5 px-2.5 text-center w-24">Satuan</th>
+                    <th className="py-2.5 px-2.5 text-left w-28">Satuan</th>
                     <th className="py-2.5 px-2.5 text-right w-40">Harga Beli (HPP)</th>
                     <th className="py-2.5 px-2.5 text-right w-36">Subtotal</th>
                     <th className="py-2.5 px-2 w-10"></th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
-                  {lines.map((line, idx) => {
-                    const sub = (Number(line.qty) || 0) * (Number(line.buyPrice) || 0);
-                    return (
-                      <tr key={line.id}>
-                        <td className="p-2">
-                          <SearchableSelect
-                            compact
-                            searchable={false}
-                            options={categoryOptions}
-                            value={line.category}
-                            onChange={(val) =>
-                              updateLine(idx, { category: val as ProductCategory })
-                            }
-                          />
-                        </td>
-                        <td className="p-2">
-                          <SearchableSelect
-                            compact
-                            options={productOptionsByCat[line.category]}
-                            value={line.productId}
-                            onChange={(val) => updateLine(idx, { productId: val })}
-                            placeholder={`Pilih ${line.category}...`}
-                            searchPlaceholder={`Ketik nama ${line.category.toLowerCase()}...`}
-                          />
-                        </td>
-                        <td className="p-2">
-                          <input
-                            type="number"
-                            min={0.1}
-                            step="any"
-                            value={line.qty}
-                            onChange={(e) =>
-                              updateLine(idx, { qty: parseFloat(e.target.value) || 0 })
-                            }
-                            className="w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border border-[#DCD5C9] bg-white tabular-nums font-semibold"
-                          />
-                        </td>
-                        <td className="p-2 text-center">
-                          <span className="inline-block px-2.5 py-1.5 rounded-xl border field-auto text-xs font-bold">
-                            {line.unit}
-                          </span>
-                        </td>
-                        <td className="p-2">
-                          <CurrencyInput
-                            compact
-                            autoFilled
-                            value={line.buyPrice}
-                            onChange={(val) => updateLine(idx, { buyPrice: val })}
-                          />
-                        </td>
-                        <td className="p-2 text-right font-mono font-bold tabular-nums whitespace-nowrap text-xs">
-                          {formatRupiah(sub)}
-                        </td>
-                        <td className="p-2 text-center">
-                          <button
-                            type="button"
-                            disabled={lines.length <= 1}
-                            onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                            className="p-1.5 text-[#8A8379] hover:text-[#9E2A2B] disabled:opacity-30 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {lines.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 px-4 text-center text-xs text-[#64748B]">
+                        Belum ada barang dipilih. Klik tombol{' '}
+                        <strong className="text-[#047857]">+ Sayur</strong>,{' '}
+                        <strong className="text-[#B45309]">+ Buah</strong>, atau{' '}
+                        <strong className="text-[#1D4ED8]">+ Lainnya</strong> di atas untuk menambah baris barang.
+                      </td>
+                    </tr>
+                  ) : (
+                    lines.map((line, idx) => {
+                      const sub = (Number(line.qty) || 0) * (Number(line.buyPrice) || 0);
+                      return (
+                        <tr key={line.id}>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              searchable={false}
+                              options={categoryOptions}
+                              value={line.category}
+                              placeholder="Pilih..."
+                              onChange={(val) =>
+                                updateLine(idx, { category: val as ProductCategory })
+                              }
+                            />
+                          </td>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              disabled={!line.category}
+                              options={productOptionsByCat[line.category] || []}
+                              value={line.productId}
+                              onChange={(val) => updateLine(idx, { productId: val })}
+                              placeholder={
+                                line.category
+                                  ? `Pilih ${line.category}...`
+                                  : 'Pilih kategori dulu...'
+                              }
+                              searchPlaceholder={
+                                line.category
+                                  ? `Ketik nama ${line.category.toLowerCase()}...`
+                                  : 'Ketik nama barang...'
+                              }
+                            />
+                          </td>
+                          <td className="p-2">
+                            <DecimalInput
+                              min={0}
+                              allowBlankZero
+                              placeholder="0"
+                              value={line.qty}
+                              onChange={(val) => updateLine(idx, { qty: val })}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border border-[#CBD5E1] bg-white tabular-nums font-semibold"
+                            />
+                          </td>
+                          <td className="p-2">
+                            <SearchableSelect
+                              compact
+                              autoFilled={Boolean(line.productId && line.unit)}
+                              options={unitOptions}
+                              value={line.unit}
+                              placeholder="Satuan..."
+                              searchPlaceholder="Cari satuan..."
+                              onChange={(val) => updateLine(idx, { unit: val })}
+                            />
+                          </td>
+                          <td className="p-2">
+                            <CurrencyInput
+                              compact
+                              allowBlankZero
+                              autoFilled={Boolean(line.productId)}
+                              value={line.buyPrice}
+                              onChange={(val) => updateLine(idx, { buyPrice: val })}
+                            />
+                          </td>
+                          <td className="p-2 text-right font-mono font-bold tabular-nums whitespace-nowrap text-xs">
+                            {formatRupiah(sub)}
+                          </td>
+                          <td className="p-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                              className="p-1.5 text-[#94A3B8] hover:text-[#DC2626] cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
 
-            <div className="flex items-center justify-between bg-[#181715] text-white rounded-2xl px-6 py-4">
+            <div className="flex items-center justify-between bg-[#059669] text-white rounded-2xl px-6 py-4">
               <div>
-                <p className="text-[11px] text-[#A8A298] uppercase">Total Pembelanjaan Stok</p>
-                <p className="text-xs text-[#D4CEC3] mt-0.5">
+                <p className="text-[11px] text-[#94A3B8] uppercase">Total Pembelanjaan Stok</p>
+                <p className="text-xs text-[#CBD5E1] mt-0.5">
                   {!isCredit && payImmediately && !editing
                     ? `Masuk Stok Gudang (FIFO) + langsung lunas via ${paymentMethod}`
                     : 'Masuk Stok Gudang (FIFO) + dicatat sebagai Utang Supplier'}
                 </p>
               </div>
-              <p className="text-2xl font-mono font-bold text-[#A3D9B1] tabular-nums">
+              <p className="text-2xl font-mono font-bold text-[#6EE7B7] tabular-nums">
                 {formatRupiah(totalPurchaseForm)}
               </p>
             </div>
@@ -978,7 +1008,6 @@ export function PurchasesPage({
         </form>
       </Modal>
 
-      {/* Modal Bayar Utang Supplier — Nominal Default 0 & Tidak Boleh Melebihi Sisa */}
       <Modal
         open={payFormOpen}
         onClose={() => setPayFormOpen(false)}
@@ -994,7 +1023,7 @@ export function PurchasesPage({
             <button
               type="button"
               onClick={() => setPayFormOpen(false)}
-              className="px-4 py-2 text-sm rounded-xl border border-[#DCD5C9] text-[#47423B] cursor-pointer"
+              className="px-4 py-2 text-sm rounded-xl border border-[#CBD5E1] text-[#334155] cursor-pointer"
             >
               Batal
             </button>
@@ -1002,7 +1031,7 @@ export function PurchasesPage({
               type="submit"
               form="supplier-pay-form"
               disabled={savingPay || isSupplierOverLimit || spAmount <= 0}
-              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#181715] text-white hover:bg-[#2F2C28] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               {savingPay ? 'Menyimpan...' : 'Simpan Pembayaran Supplier'}
             </button>
@@ -1011,7 +1040,7 @@ export function PurchasesPage({
       >
         <form id="supplier-pay-form" onSubmit={handleSaveSupplierPay} className="space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+            <label className="block text-xs font-semibold text-[#64748B] mb-1">
               Pilih Nota Belanja Supplier *
             </label>
             <SearchableSelect
@@ -1027,22 +1056,22 @@ export function PurchasesPage({
           </div>
 
           {selectedPurchaseForPay && (
-            <div className="grid grid-cols-3 gap-2 bg-[#F9F7F3] border border-[#E2DCD2] rounded-xl p-3 text-xs">
+            <div className="grid grid-cols-3 gap-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-3 text-xs">
               <div>
-                <p className="text-[#6C665E]">Total Nota</p>
+                <p className="text-[#64748B]">Total Nota</p>
                 <p className="font-mono font-bold tabular-nums mt-0.5">
                   {formatRupiah(selectedPurchaseForPay.purchase.totalAmount)}
                 </p>
               </div>
               <div>
-                <p className="text-[#6C665E]">Sudah Dibayar</p>
-                <p className="font-mono font-bold text-[#2C553A] tabular-nums mt-0.5">
+                <p className="text-[#64748B]">Sudah Dibayar</p>
+                <p className="font-mono font-bold text-[#059669] tabular-nums mt-0.5">
                   {formatRupiah(selectedPurchaseForPay.paidAmount)}
                 </p>
               </div>
               <div>
-                <p className="text-[#6C665E]">Sisa Utang</p>
-                <p className="font-mono font-bold text-[#9E2A2B] tabular-nums mt-0.5">
+                <p className="text-[#64748B]">Sisa Utang</p>
+                <p className="font-mono font-bold text-[#DC2626] tabular-nums mt-0.5">
                   {formatRupiah(maxAllowedSupplierPay)}
                 </p>
               </div>
@@ -1051,9 +1080,9 @@ export function PurchasesPage({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="flex items-center justify-between text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
                 <span>No. Bukti Bayar *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#E8F0EA] text-[#234B31] text-[9px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
                   AUTO
                 </span>
               </label>
@@ -1065,7 +1094,7 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Tanggal Bayar *
               </label>
               <input
@@ -1073,21 +1102,21 @@ export function PurchasesPage({
                 required
                 value={spDate}
                 onChange={(e) => setSpDate(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
           </div>
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-xs font-semibold text-[#6C665E]">
+              <label className="text-xs font-semibold text-[#64748B]">
                 Nominal Dibayar (Rp) *
               </label>
               {maxAllowedSupplierPay > 0 && (
                 <button
                   type="button"
                   onClick={() => setSpAmount(maxAllowedSupplierPay)}
-                  className="text-[11px] font-semibold text-[#2C553A] hover:underline cursor-pointer"
+                  className="text-[11px] font-semibold text-[#059669] hover:underline cursor-pointer"
                 >
                   Isi Lunas ({formatRupiah(maxAllowedSupplierPay)})
                 </button>
@@ -1101,15 +1130,15 @@ export function PurchasesPage({
               error={isSupplierOverLimit}
             />
             {isSupplierOverLimit ? (
-              <div className="mt-2 p-2.5 rounded-xl bg-[#FCECEC] border border-[#F2C9C9] text-[#9E2A2B] text-xs flex items-center gap-2 font-semibold">
+              <div className="mt-2 p-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] text-xs flex items-center gap-2 font-semibold">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 Nominal tidak boleh melebihi sisa utang ({formatRupiah(maxAllowedSupplierPay)})!
               </div>
             ) : (
               selectedPurchaseForPay && (
-                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#181715] text-white text-xs">
-                  <span className="text-[#D4CEC3]">Sisa Utang Setelah Pembayaran Ini:</span>
-                  <span className="font-mono font-bold text-sm text-[#A3D9B1] tabular-nums">
+                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#059669] text-white text-xs">
+                  <span className="text-[#CBD5E1]">Sisa Utang Setelah Pembayaran Ini:</span>
+                  <span className="font-mono font-bold text-sm text-[#6EE7B7] tabular-nums">
                     {remainingDebtAfterPay === 0 && spAmount > 0
                       ? 'Rp 0 (LUNAS)'
                       : formatRupiah(remainingDebtAfterPay)}
@@ -1121,7 +1150,7 @@ export function PurchasesPage({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Payment Method *
               </label>
               <SearchableSelect
@@ -1132,7 +1161,7 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 PIC Input *
               </label>
               <SearchableSelect
@@ -1143,30 +1172,29 @@ export function PurchasesPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 No. Referensi Transfer
               </label>
               <input
                 value={spRefNo}
                 onChange={(e) => setSpRefNo(e.target.value)}
-                placeholder="Misal: BCA-OUT-9921"
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                placeholder="Masukkan no. referensi transfer"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#6C665E] mb-1">Catatan</label>
+              <label className="block text-xs font-semibold text-[#64748B] mb-1">Catatan</label>
               <input
                 value={spNotes}
                 onChange={(e) => setSpNotes(e.target.value)}
-                placeholder="Misal: Cicilan termin 1 / Pelunasan"
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#DCD5C9]"
+                placeholder="Masukkan catatan pembayaran..."
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
           </div>
         </form>
       </Modal>
 
-      {/* Modal Detail Belanja */}
       <Modal
         open={!!viewSummary}
         onClose={() => setViewSummary(null)}
@@ -1187,14 +1215,14 @@ export function PurchasesPage({
                     setViewSummary(null);
                     openCreateSupplierPay(id);
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#2C553A] text-white hover:bg-[#21422C] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
                 >
                   <CreditCard className="w-4 h-4" /> Bayar Sisa Utang
                 </button>
               )}
               <button
                 onClick={() => setViewSummary(null)}
-                className="px-4 py-2 text-sm rounded-xl border border-[#DCD5C9] text-[#47423B] cursor-pointer"
+                className="px-4 py-2 text-sm rounded-xl border border-[#CBD5E1] text-[#334155] cursor-pointer"
               >
                 Tutup
               </button>
@@ -1205,34 +1233,34 @@ export function PurchasesPage({
         {viewSummary && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">Total Belanja</p>
-                <p className="font-mono font-bold text-[#181715] mt-0.5 tabular-nums">
+              <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">Total Belanja</p>
+                <p className="font-mono font-bold text-[#0F172A] mt-0.5 tabular-nums">
                   {formatRupiah(viewSummary.purchase.totalAmount)}
                 </p>
               </div>
-              <div className="bg-[#E8F0EA] p-3 rounded-xl border border-[#CBE0D1]">
-                <p className="text-[#234B31]">Sudah Dibayar</p>
-                <p className="font-mono font-bold text-[#234B31] mt-0.5 tabular-nums">
+              <div className="bg-[#ECFDF5] p-3 rounded-xl border border-[#A7F3D0]">
+                <p className="text-[#047857]">Sudah Dibayar</p>
+                <p className="font-mono font-bold text-[#047857] mt-0.5 tabular-nums">
                   {formatRupiah(viewSummary.paidAmount)}
                 </p>
               </div>
-              <div className="bg-[#FCECEC] p-3 rounded-xl border border-[#F2C9C9]">
-                <p className="text-[#9E2A2B]">Sisa Utang</p>
-                <p className="font-mono font-bold text-[#9E2A2B] mt-0.5 tabular-nums">
+              <div className="bg-[#FEF2F2] p-3 rounded-xl border border-[#FECACA]">
+                <p className="text-[#DC2626]">Sisa Utang</p>
+                <p className="font-mono font-bold text-[#DC2626] mt-0.5 tabular-nums">
                   {formatRupiah(viewSummary.remainingDebt)}
                 </p>
               </div>
-              <div className="bg-[#F9F7F3] p-3 rounded-xl border border-[#E2DCD2]">
-                <p className="text-[#6C665E]">PIC Input</p>
-                <p className="font-bold text-[#181715] mt-0.5">{viewSummary.purchase.pic}</p>
+              <div className="bg-[#F8FAFC] p-3 rounded-xl border border-[#E2E8F0]">
+                <p className="text-[#64748B]">PIC Input</p>
+                <p className="font-bold text-[#0F172A] mt-0.5">{viewSummary.purchase.pic}</p>
               </div>
             </div>
 
-            <div className="border border-[#E2DCD2] rounded-xl overflow-hidden">
+            <div className="border border-[#E2E8F0] rounded-xl overflow-hidden">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-[#F9F7F3] border-b border-[#E2DCD2] text-[11px] uppercase text-[#6C665E]">
+                  <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] uppercase text-[#64748B]">
                     <th className="py-2.5 px-3 text-left">Barang</th>
                     <th className="py-2.5 px-3 text-left">Kategori</th>
                     <th className="py-2.5 px-3 text-right">Qty</th>
@@ -1241,7 +1269,7 @@ export function PurchasesPage({
                     <th className="py-2.5 px-3 text-right">Subtotal</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#ECE7DE]">
+                <tbody className="divide-y divide-[#F1F5F9]">
                   {viewSummary.purchase.items.map((i) => (
                     <tr key={i.id}>
                       <td className="py-2.5 px-3 font-semibold">{i.productName}</td>
@@ -1268,20 +1296,20 @@ export function PurchasesPage({
 
             {viewSummary.payments.length > 0 && (
               <div>
-                <h4 className="text-xs font-bold uppercase text-[#6C665E] mb-2">
+                <h4 className="text-xs font-bold uppercase text-[#64748B] mb-2">
                   Riwayat Pembayaran Nota Ini
                 </h4>
                 <div className="space-y-1.5">
                   {viewSummary.payments.map((sp) => (
                     <div
                       key={sp.id}
-                      className="flex justify-between items-center text-xs bg-[#F9F7F3] px-3 py-2 rounded-xl border border-[#E2DCD2]"
+                      className="flex justify-between items-center text-xs bg-[#F8FAFC] px-3 py-2 rounded-xl border border-[#E2E8F0]"
                     >
                       <span>
                         <strong className="font-mono">{sp.voucherNumber}</strong> •{' '}
                         {formatDateID(sp.paymentDate)} • {sp.paymentMethod} ({sp.pic})
                       </span>
-                      <span className="font-mono font-bold text-[#2C553A] tabular-nums">
+                      <span className="font-mono font-bold text-[#059669] tabular-nums">
                         {formatRupiah(sp.amount)}
                       </span>
                     </div>
@@ -1293,7 +1321,6 @@ export function PurchasesPage({
         )}
       </Modal>
 
-      {/* Modal Detail Bayar Supplier */}
       <Modal
         open={!!viewPay}
         onClose={() => setViewPay(null)}
@@ -1302,42 +1329,42 @@ export function PurchasesPage({
       >
         {viewPay && (
           <div className="space-y-3 text-sm">
-            <div className="bg-[#FCECEC] border border-[#F2C9C9] rounded-xl p-4 text-center">
-              <p className="text-xs text-[#9E2A2B] font-semibold uppercase">Nominal Dibayar</p>
-              <p className="text-2xl font-mono font-bold text-[#9E2A2B] tabular-nums mt-1">
+            <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-xl p-4 text-center">
+              <p className="text-xs text-[#DC2626] font-semibold uppercase">Nominal Dibayar</p>
+              <p className="text-2xl font-mono font-bold text-[#DC2626] tabular-nums mt-1">
                 {formatRupiah(viewPay.amount)}
               </p>
             </div>
-            <div className="divide-y divide-[#ECE7DE] border border-[#E2DCD2] rounded-xl px-4">
+            <div className="divide-y divide-[#F1F5F9] border border-[#E2E8F0] rounded-xl px-4">
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">No. Nota Beli</span>
+                <span className="text-[#64748B]">No. Nota Beli</span>
                 <span className="font-mono font-bold">{viewPay.invoiceNumber}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Supplier</span>
+                <span className="text-[#64748B]">Supplier</span>
                 <span className="font-semibold text-right">{viewPay.supplierName}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Tanggal Bayar</span>
+                <span className="text-[#64748B]">Tanggal Bayar</span>
                 <span>{formatDateID(viewPay.paymentDate)}</span>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">Payment Method</span>
+                <span className="text-[#64748B]">Payment Method</span>
                 <Badge color="blue">{viewPay.paymentMethod}</Badge>
               </div>
               <div className="py-2.5 flex justify-between">
-                <span className="text-[#6C665E]">PIC Input</span>
+                <span className="text-[#64748B]">PIC Input</span>
                 <span className="font-semibold">{viewPay.pic}</span>
               </div>
               {viewPay.referenceNo && (
                 <div className="py-2.5 flex justify-between">
-                  <span className="text-[#6C665E]">Ref Transfer</span>
+                  <span className="text-[#64748B]">Ref Transfer</span>
                   <span>{viewPay.referenceNo}</span>
                 </div>
               )}
               {viewPay.notes && (
                 <div className="py-2.5 flex justify-between gap-4">
-                  <span className="text-[#6C665E]">Catatan</span>
+                  <span className="text-[#64748B]">Catatan</span>
                   <span className="text-right">{viewPay.notes}</span>
                 </div>
               )}
