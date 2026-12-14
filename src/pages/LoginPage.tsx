@@ -153,7 +153,7 @@ export function LoginPage({
         </div>
       </div>
 
-      <div className="hidden lg:flex lg:w-[48%] xl:w-[50%] bg-[#090D12] text-white p-10 xl:p-14 pb-20 flex-col justify-between relative overflow-hidden border-r border-white/[0.06]">
+      <div className="hidden lg:flex lg:w-[48%] xl:w-[50%] bg-[#090D12] text-white p-10 xl:p-14 flex-col justify-between relative overflow-hidden border-r border-white/[0.06]">
         <div
           className="pointer-events-none absolute -top-36 -left-24 w-[480px] h-[480px] rounded-full opacity-[0.16] blur-[110px]"
           style={{ background: 'radial-gradient(circle, #10B981 0%, transparent 70%)' }}
@@ -230,12 +230,37 @@ export function LoginPage({
           </div>
         </div>
 
-        <div className="relative text-xs text-[#64748B] flex items-center justify-between gap-4 pt-5 border-t border-white/[0.08]">
-          <span className="truncate">{profile?.address || ''}</span>
+        <div className="relative text-xs text-[#64748B] flex flex-wrap items-center justify-between gap-3 pt-5 border-t border-white/[0.08]">
+          <span className="truncate flex-1 min-w-[140px]">{profile?.address || ''}</span>
+          <a
+            href="https://daysheet.id"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Kunjungi daysheet.id"
+            className="group inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.08] hover:border-[#34D399]/35 transition-all duration-200 shrink-0 cursor-pointer"
+          >
+            <img
+              src="/daysheet-loading-logo.png"
+              alt="DaySheet"
+              className="h-[22px] w-auto object-contain shrink-0 drop-shadow-[0_0_8px_rgba(88,176,250,0.35)] group-hover:scale-[1.03] transition-transform duration-200"
+            />
+            <span className="h-3.5 w-px bg-white/15 shrink-0" />
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] text-[#94A3B8] font-medium">
+              <span className="font-mono text-[10.5px] text-[#64748B]">
+                © {new Date().getFullYear()}
+              </span>
+              <span>Copyright by</span>
+              <span className="inline-flex items-baseline font-extrabold tracking-tight text-xs group-hover:underline decoration-[#2DD4BF]/50 underline-offset-2">
+                <span className="daysheet-day-shiny">Day</span>
+                <span className="daysheet-sheet-shiny">Sheet.id</span>
+              </span>
+              <ExternalLink className="w-3 h-3 text-[#64748B] group-hover:text-[#34D399] group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-all duration-200 shrink-0" />
+            </span>
+          </a>
         </div>
       </div>
 
-      <div className="flex-1 flex flex-col justify-center p-4 sm:p-8 lg:p-12 pb-20 relative overflow-hidden">
+      <div className="flex-1 flex flex-col justify-center p-4 sm:p-8 lg:p-12 relative overflow-hidden">
         <div className="relative w-full max-w-[430px] mx-auto animate-fade-up">
           <div
             key={shakeKey}
@@ -360,10 +385,36 @@ export function LoginPage({
               </div>
             </div>
           </div>
+
+          <div className="lg:hidden mt-6 flex justify-center">
+            <a
+              href="https://daysheet.id"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Kunjungi daysheet.id"
+              className="group inline-flex items-center justify-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white border border-[#E2E8F0] shadow-xs hover:border-[#CBD5E1] transition-all duration-200 cursor-pointer"
+            >
+              <img
+                src="/daysheet-loading-logo.png"
+                alt="DaySheet"
+                className="h-[22px] w-auto object-contain shrink-0"
+              />
+              <span className="h-3.5 w-px bg-[#CBD5E1] shrink-0" />
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] text-[#64748B] font-medium">
+                <span className="font-mono text-[10.5px] text-[#94A3B8]">
+                  © {new Date().getFullYear()}
+                </span>
+                <span>Copyright by</span>
+                <span className="inline-flex items-baseline font-extrabold tracking-tight text-xs">
+                  <span className="daysheet-copyright-day">Day</span>
+                  <span className="daysheet-copyright-sheet">Sheet.id</span>
+                </span>
+                <ExternalLink className="w-3 h-3 text-[#94A3B8] group-hover:text-[#059669] transition-colors shrink-0" />
+              </span>
+            </a>
+          </div>
         </div>
       </div>
-
-      <DaysheetCopyright fixed />
     </div>
   );
 }
