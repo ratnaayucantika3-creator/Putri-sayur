@@ -68,6 +68,7 @@ function compressLogoToDataUrl(file: File, maxSize = 360): Promise<string> {
 export function SettingsPage({
   activeSection,
   db,
+  isMaster = false,
   onCreate,
   onUpdate,
   onDelete,
@@ -77,6 +78,7 @@ export function SettingsPage({
 }: {
   activeSection: SettingsSection;
   db: DatabaseState;
+  isMaster?: boolean;
   onCreate: (col: CollectionKey, data: Record<string, unknown>) => Promise<void>;
   onUpdate: (col: CollectionKey, id: string, data: Record<string, unknown>) => Promise<void>;
   onDelete: (col: CollectionKey, id: string) => Promise<void>;
@@ -313,7 +315,8 @@ export function SettingsPage({
         actions={
           activeSection !== 'profile' &&
           activeSection !== 'transactions' &&
-          activeSection !== 'customerPrices' && (
+          activeSection !== 'customerPrices' &&
+          (isMaster || (activeSection !== 'users' && activeSection !== 'paymentMethods')) && (
             <button
               onClick={openAdd}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] cursor-pointer"
@@ -324,9 +327,9 @@ export function SettingsPage({
         }
       />
 
-      {activeSection === 'paymentMethods' && (
+      {activeSection === 'paymentMethods' && isMaster && (
         <div className="space-y-4">
-          <div className="bg-[#059669] text-white rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="bg-[#0F172A] text-white rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <p className="text-[11px] uppercase tracking-wider text-[#94A3B8] flex items-center gap-1.5">
                 <Wallet className="w-3.5 h-3.5 text-[#6EE7B7]" /> Total Saldo Awal Semua Kas & Rekening
@@ -612,7 +615,7 @@ export function SettingsPage({
         />
       )}
 
-      {activeSection === 'users' && (
+      {activeSection === 'users' && isMaster && (
         <div className="space-y-4">
           <div className="p-4 rounded-2xl bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs flex items-start gap-2.5">
             <Shield className="w-4 h-4 shrink-0 mt-0.5 text-[#059669]" />
@@ -823,16 +826,18 @@ export function SettingsPage({
                 className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
               />
             </div>
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-[#64748B] mb-1">
-                Informasi Rekening Pembayaran (Muncul di Invoice)
-              </label>
-              <input
-                value={profileForm.bankInfo}
-                onChange={(e) => setProfileForm({ ...profileForm, bankInfo: e.target.value })}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
-              />
-            </div>
+            {isMaster && (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-[#64748B] mb-1">
+                  Informasi Rekening Pembayaran (Muncul di Invoice)
+                </label>
+                <input
+                  value={profileForm.bankInfo}
+                  onChange={(e) => setProfileForm({ ...profileForm, bankInfo: e.target.value })}
+                  className="w-full px-3 py-2 text-sm rounded-xl border border-[#CBD5E1]"
+                />
+              </div>
+            )}
             <div>
               <label className="block text-xs font-semibold text-[#64748B] mb-1">
                 Nama Penandatangan Invoice
@@ -854,13 +859,19 @@ export function SettingsPage({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#F1F5F9]">
-            <button
-              type="button"
-              onClick={() => setResetConfirm(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl border border-[#FECACA] text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" /> Reset Database (Kosongkan)
-            </button>
+            {isMaster ? (
+              <button
+                type="button"
+                onClick={() => setResetConfirm(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl border border-[#FECACA] text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> Reset Database (Kosongkan)
+              </button>
+            ) : (
+              <span className="text-xs text-[#64748B]">
+                Pengaturan rekening, akun, & reset database hanya dapat diubah oleh Master.
+              </span>
+            )}
             <button
               type="submit"
               disabled={savingProfile}
@@ -872,7 +883,7 @@ export function SettingsPage({
         </form>
       )}
 
-      {activeSection === 'transactions' && (
+      {activeSection === 'transactions' && isMaster && (
         <TransactionHistoryPanel
           onAfterRollback={(msg, type) => onAfterRollback?.(msg, type)}
         />
@@ -1084,7 +1095,7 @@ export function SettingsPage({
             </>
           )}
 
-          {activeSection === 'users' && (
+          {activeSection === 'users' && isMaster && (
             <>
               <div>
                 <label className="block text-xs font-semibold text-[#64748B] mb-1">

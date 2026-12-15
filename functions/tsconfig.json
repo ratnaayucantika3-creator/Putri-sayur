@@ -18,6 +18,7 @@
     "../server/supabaseDb.ts",
     "../server/config.ts",
     "../server/passwordHash.ts",
+    "../server/authToken.ts",
     "../server/v3Overlay.ts"
   ]
 }

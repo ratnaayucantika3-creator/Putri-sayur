@@ -30,16 +30,18 @@ const AUTH_STORAGE_KEY = 'segarledger_auth_user';
 let lastStateEtag: string | null = null;
 let lastProfileEtag: string | null = null;
 let lastTxId: string | undefined = undefined;
+let unauthorizedHandler: (() => void) | null = null;
 
 function getCurrentActorHeaders(): Record<string, string> {
   try {
     const raw = localStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return { 'x-actor': 'anonymous' };
-    const parsed = JSON.parse(raw) as { id?: string; username?: string };
+    const parsed = JSON.parse(raw) as { id?: string; username?: string; token?: string };
     const headers: Record<string, string> = {
       'x-actor': parsed?.username || 'anonymous',
     };
     if (parsed?.id) headers['x-actor-id'] = parsed.id;
+    if (parsed?.token) headers['Authorization'] = `Bearer ${parsed.token}`;
     return headers;
   } catch {
     return { 'x-actor': 'anonymous' };
@@ -74,6 +76,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   });
 
   if (!res.ok) {
+    if (res.status === 401 && url !== '/api/auth/login' && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     let msg = `Request failed (${res.status})`;
     try {
       const json = await res.json();
@@ -91,6 +96,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getLastTxId: () => lastTxId,
+  setUnauthorizedHandler: (fn: (() => void) | null) => {
+    unauthorizedHandler = fn;
+  },
   resetSyncCache: () => {
     lastStateEtag = null;
     lastProfileEtag = null;
@@ -125,6 +133,9 @@ export const api = {
       return { changed: false, data: null };
     }
     if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
       let msg = `Gagal memuat data (${res.status})`;
       try {
         const json = await res.json();
@@ -140,13 +151,14 @@ export const api = {
   },
 
   login: (username: string, password: string) =>
-    request<{ ok: boolean; user: { id: string; username: string; fullName: string; role: string } }>(
-      '/api/auth/login',
-      {
-        method: 'POST',
-        body: JSON.stringify({ username, password }),
-      }
-    ),
+    request<{
+      ok: boolean;
+      user: { id: string; username: string; fullName: string; role: string };
+      token?: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
   resetDatabase: () => request<DatabaseState>('/api/reset', { method: 'POST' }),
   uploadImage: (dataUrl: string, filename: string) =>
     request<{ url: string }>('/api/upload', {
@@ -198,6 +210,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ pruneAfterManual }),
     }),
-  getBackupDownloadUrl: (filename: string) =>
-    `${API_BASE}/api/transactions/backups/${encodeURIComponent(filename)}`,
+  downloadBackup: async (filename: string) => {
+    const res = await fetch(
+      `${API_BASE}/api/transactions/backups/${encodeURIComponent(filename)}`,
+      { headers: { ...getCurrentActorHeaders() } }
+    );
+    if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(`Gagal mengunduh backup (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 };

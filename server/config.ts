@@ -15,6 +15,7 @@ export interface AppConfig {
   host: string;
   nodeEnv: string;
   serviceName: string;
+  authSecret: string;
   corsOrigins: string | string[];
   jsonBodyLimit: string;
   dataDir: string;
@@ -94,6 +95,7 @@ export function loadConfig(): AppConfig {
     host: process.env.HOST?.trim() || '0.0.0.0',
     nodeEnv: process.env.NODE_ENV?.trim() || 'development',
     serviceName: process.env.SERVICE_NAME?.trim() || 'segar-erp-api',
+    authSecret: process.env.AUTH_SECRET?.trim() || '',
     corsOrigins,
     jsonBodyLimit: process.env.JSON_BODY_LIMIT?.trim() || '15mb',
     dataDir,

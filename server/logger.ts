@@ -212,6 +212,7 @@ export const logger = {
 export interface RequestTraceContext {
   requestId: string;
   cfRay?: string;
+  cfConnectingIp?: string;
   actor: string;
   actorId?: string;
   startedAt: number;
@@ -227,6 +228,7 @@ declare global {
 
 export function requestObservabilityMiddleware(req: Request, res: Response, next: NextFunction): void {
   const cfRay = req.header('cf-ray') || undefined;
+  const cfConnectingIp = req.header('cf-connecting-ip') || undefined;
   const requestId = req.header('x-request-id') || cfRay || crypto.randomUUID();
   const actor = req.header('x-actor') || 'anonymous';
   const actorId = req.header('x-actor-id') || undefined;
@@ -235,6 +237,7 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
   req.trace = {
     requestId,
     cfRay,
+    cfConnectingIp,
     actor,
     actorId,
     startedAt,
@@ -253,7 +256,7 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
       cfRay,
       cfConnectingIp: req.header('cf-connecting-ip') || undefined,
       ip: req.ip,
-      actor,
+      actor: req.trace?.actor || 'anonymous',
       method: req.method,
       path: req.originalUrl || req.path,
       status: res.statusCode,

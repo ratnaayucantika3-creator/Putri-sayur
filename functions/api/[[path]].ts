@@ -20,6 +20,17 @@ import {
 } from '../../server/supabaseDb';
 import { maskPasswordHash } from '../../server/passwordHash';
 import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  extractBearerToken,
+  recordLoginFailure,
+  resolveAuthSecret,
+  scrubSensitiveFields,
+  SECURITY_RESPONSE_HEADERS,
+  signAuthToken,
+  verifyAuthToken,
+} from '../../server/authToken';
+import {
   isMasterRole,
   type DatabaseState,
   type StoreProfile,
@@ -54,6 +65,8 @@ interface PagesEventContext<E = WorkerEnv> {
   waitUntil(promise: Promise<unknown>): void;
   next(): Promise<Response>;
 }
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 const COLLECTIONS: CollectionKey[] = [
   'units',
@@ -118,7 +131,9 @@ function redactStateForNonMaster(state: DatabaseState): DatabaseState {
     profile: {
       ...state.profile,
       initialCapital: 0,
+      bankInfo: '',
     },
+    users: [],
     paymentMethods: (state.paymentMethods || []).map((pm) => ({
       ...pm,
       openingBalance: 0,
@@ -127,62 +142,52 @@ function redactStateForNonMaster(state: DatabaseState): DatabaseState {
   };
 }
 
-async function isActorMaster(
+async function resolveVerifiedWorkerActor(
+  request: Request,
   sb: SupabaseClient,
-  actorUsername: string | undefined,
-  actorId: string | undefined
-): Promise<boolean> {
-  const actor = String(actorUsername || '').trim().toLowerCase();
-  const cleanId = String(actorId || '').trim();
-  const hasValidUuid =
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId);
-  if ((!actor || actor === 'anonymous') && !hasValidUuid) return false;
+  authSecret: string
+): Promise<{ id: string; username: string; role: string; isMaster: boolean } | null> {
+  const token = extractBearerToken(request.headers.get('authorization'));
+  if (!token) return null;
+  const claims = verifyAuthToken(token, authSecret);
+  if (!claims) return null;
 
   const cachedUsers = getCachedUsers();
   if (cachedUsers) {
-    const byId = hasValidUuid ? cachedUsers.find((u) => u.id === cleanId) : undefined;
-    const byName =
-      actor && actor !== 'anonymous'
-        ? cachedUsers.find((u) => u.username.trim().toLowerCase() === actor)
-        : undefined;
-    const matched = byId || byName;
-    if (matched) return matched.isActive !== false && isMasterRole(matched.role);
-  }
-
-  if (hasValidUuid) {
-    const { data: byIdRow, error: idErr } = await sb
-      .from('app_users')
-      .select('role, is_active')
-      .eq('id', cleanId)
-      .maybeSingle();
-    if (!idErr && byIdRow) {
-      return byIdRow.is_active !== false && isMasterRole(String(byIdRow.role || ''));
+    const matched = cachedUsers.find((u) => u.id === claims.sub);
+    if (matched) {
+      if (matched.isActive === false) return null;
+      return {
+        id: matched.id,
+        username: matched.username,
+        role: matched.role,
+        isMaster: isMasterRole(matched.role),
+      };
     }
   }
 
-  if (actor && actor !== 'anonymous') {
-    const { data, error } = await sb
-      .from('app_users')
-      .select('role, is_active')
-      .ilike('username', actor)
-      .maybeSingle();
-    if (!error && data) {
-      return data.is_active !== false && isMasterRole(String(data.role || ''));
-    }
-  }
-
-  return false;
+  const { data, error } = await sb
+    .from('app_users')
+    .select('id, username, role, is_active')
+    .eq('id', claims.sub)
+    .maybeSingle();
+  if (error || !data || data.is_active === false) return null;
+  const role = String(data.role || 'Admin');
+  return {
+    id: String(data.id),
+    username: String(data.username),
+    role,
+    isMaster: isMasterRole(role),
+  };
 }
 
 async function enforceSingleMasterUserRules(
   sb: SupabaseClient,
-  actor: string,
-  actorId: string | undefined,
+  actorIsMaster: boolean,
   op: 'create' | 'update' | 'delete',
   targetId?: string,
   payload?: Record<string, unknown>
 ): Promise<void> {
-  const actorIsMaster = await isActorMaster(sb, actor, actorId);
   if (!actorIsMaster) {
     throw new HttpApiError(
       403,
@@ -259,6 +264,9 @@ function buildCorsHeaders(request: Request, runtime: RuntimeConfig): Headers {
     'Access-Control-Expose-Headers',
     'x-request-id, x-tx-id, etag, x-state-version, x-finance-scope'
   );
+  for (const [k, v] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+    headers.set(k, v);
+  }
   return headers;
 }
 
@@ -317,14 +325,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
   const { request, env } = context;
   const runtime = parseRuntimeEnv(env);
   syncSharedServerConfig(runtime);
+  const authSecret = resolveAuthSecret(runtime.authSecret, runtime.supabase.serviceKey);
   const logger = createWorkerLogger(runtime);
   const corsHeaders = buildCorsHeaders(request, runtime);
 
   const cfRay = request.headers.get('cf-ray') || undefined;
   const cfConnectingIp = request.headers.get('cf-connecting-ip') || undefined;
   const requestId = request.headers.get('x-request-id') || cfRay || crypto.randomUUID();
-  const actor = request.headers.get('x-actor') || 'anonymous';
-  const actorId = request.headers.get('x-actor-id') || undefined;
+  let actor = 'anonymous';
   const startedAt = performance.now();
   const trace: WorkerTraceContext = {
     requestId,
@@ -352,6 +360,34 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
   let response: Response;
 
   try {
+    const isPublicEndpoint =
+      (segments.length === 0 && method === 'GET') ||
+      (segments.length === 1 && segments[0] === 'health' && method === 'GET') ||
+      (segments.length === 2 &&
+        segments[0] === 'public' &&
+        segments[1] === 'profile' &&
+        method === 'GET') ||
+      (segments.length === 2 &&
+        segments[0] === 'auth' &&
+        segments[1] === 'login' &&
+        method === 'POST');
+
+    let verifiedActor: { id: string; username: string; role: string; isMaster: boolean } | null =
+      null;
+
+    if (!isPublicEndpoint) {
+      const sbAuth = requireSupabase(runtime);
+      verifiedActor = await resolveVerifiedWorkerActor(request, sbAuth, authSecret);
+      if (!verifiedActor) {
+        throw new HttpApiError(
+          401,
+          'Sesi login tidak valid atau sudah kedaluwarsa. Silakan login kembali.'
+        );
+      }
+      actor = verifiedActor.username;
+      trace.actor = verifiedActor.username;
+    }
+
     if (segments.length === 0 && method === 'GET') {
       response = jsonResponse(
         {
@@ -367,36 +403,59 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
     } else if (segments.length === 1 && segments[0] === 'health' && method === 'GET') {
       const health = await checkWorkerSupabaseHealth(runtime);
       const sb = getWorkerSupabaseClient(runtime);
-      const txStatus =
-        sb && health.dbReady ? await getWorkerTransactionSystemStatus(sb, runtime) : null;
+      const healthActor =
+        sb && health.dbReady ? await resolveVerifiedWorkerActor(request, sb, authSecret) : null;
 
-      response = jsonResponse(
-        {
-          ok: true,
-          service: runtime.serviceName,
-          env: runtime.nodeEnv,
-          runtime: 'cloudflare-pages-functions',
-          databaseMode: health.dbReady ? 'supabase' : 'unconfigured',
-          storageMode: health.storageReady ? 'supabase-storage' : 'unconfigured',
-          atomicRpcEnabled: health.txRpcReady,
-          supabase: health,
-          transactions: txStatus
-            ? {
-                activeEntryCount: txStatus.activeEntryCount,
-                ledgerSizeMb: txStatus.ledgerSizeMb,
-                oldestEntryAgeDays: txStatus.oldestEntryAgeDays,
-                archiveAfterDays: txStatus.archiveAfterDays,
-                diskUsedPercent: txStatus.disk.usedPercent,
-                diskNearFull: txStatus.disk.isNearFull,
-                backupCount: txStatus.backups.length,
-              }
-            : null,
-          timestamp: new Date().toISOString(),
-        },
-        200,
-        corsHeaders,
-        trace
-      );
+      if (healthActor?.isMaster && sb) {
+        const txStatus = await getWorkerTransactionSystemStatus(sb, runtime);
+        response = jsonResponse(
+          {
+            ok: true,
+            service: runtime.serviceName,
+            env: runtime.nodeEnv,
+            runtime: 'cloudflare-pages-functions',
+            databaseMode: health.dbReady ? 'supabase' : 'unconfigured',
+            storageMode: health.storageReady ? 'supabase-storage' : 'unconfigured',
+            atomicRpcEnabled: health.txRpcReady,
+            supabase: health,
+            transactions: {
+              activeEntryCount: txStatus.activeEntryCount,
+              ledgerSizeMb: txStatus.ledgerSizeMb,
+              oldestEntryAgeDays: txStatus.oldestEntryAgeDays,
+              archiveAfterDays: txStatus.archiveAfterDays,
+              diskUsedPercent: txStatus.disk.usedPercent,
+              diskNearFull: txStatus.disk.isNearFull,
+              backupCount: txStatus.backups.length,
+            },
+            timestamp: new Date().toISOString(),
+          },
+          200,
+          corsHeaders,
+          trace
+        );
+      } else {
+        response = jsonResponse(
+          {
+            ok: true,
+            service: runtime.serviceName,
+            runtime: 'cloudflare-pages-functions',
+            databaseMode: health.dbReady ? 'supabase' : 'unconfigured',
+            storageMode: health.storageReady ? 'supabase-storage' : 'unconfigured',
+            atomicRpcEnabled: health.txRpcReady,
+            supabase: {
+              configured: health.configured,
+              dbReady: health.dbReady,
+              storageReady: health.storageReady,
+              txRpcReady: health.txRpcReady,
+              txLogTableReady: health.txLogTableReady,
+            },
+            timestamp: new Date().toISOString(),
+          },
+          200,
+          corsHeaders,
+          trace
+        );
+      }
     } else if (
       segments.length === 2 &&
       segments[0] === 'public' &&
@@ -416,8 +475,17 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       } else {
         const fullProfile = await getCachedProfileFromSupabase(sb);
         const publicProfile: StoreProfile = {
-          ...fullProfile,
+          storeName: fullProfile.storeName || '',
+          tagline: fullProfile.tagline || '',
+          logoUrl: fullProfile.logoUrl || undefined,
+          address: fullProfile.address || '',
+          phone: '',
+          email: '',
+          bankInfo: '',
+          signerName: '',
+          signerTitle: '',
           initialCapital: 0,
+          initialCapitalDate: '',
         };
         logger.dbOp({
           operation: 'GET',
@@ -442,7 +510,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         invalidateSupabaseCache('force-refresh');
       }
 
-      const master = await isActorMaster(sb, actor, actorId);
+      const master = Boolean(verifiedActor?.isMaster);
       const scope: 'master' | 'admin' = master ? 'master' : 'admin';
       const etag = getStateEtag(scope);
 
@@ -510,10 +578,23 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         throw new HttpApiError(400, 'Username dan password wajib diisi.');
       }
 
+      const rateKey = `${cfConnectingIp || 'edge'}:${username.toLowerCase()}`;
+      const rateCheck = checkLoginRateLimit(rateKey);
+      if (!rateCheck.allowed) {
+        throw new HttpApiError(
+          429,
+          `Terlalu banyak percobaan login gagal. Coba lagi dalam ${rateCheck.retryAfterSec} detik.`
+        );
+      }
+
       const user = await authenticateUserInSupabase(sb, username, password);
       if (!user) {
+        recordLoginFailure(rateKey);
         throw new HttpApiError(401, 'Username atau password salah. Silakan periksa kembali.');
       }
+
+      clearLoginFailures(rateKey);
+      const token = signAuthToken(user, authSecret);
 
       logger.dbOp({
         operation: 'POST',
@@ -526,7 +607,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         dbData: { username: user.username, fullName: user.fullName, role: user.role },
       });
 
-      response = jsonResponse({ ok: true, user }, 200, corsHeaders, trace);
+      response = jsonResponse({ ok: true, user, token }, 200, corsHeaders, trace);
     } else if (segments.length === 1 && segments[0] === 'upload' && method === 'POST') {
       const sb = requireSupabase(runtime);
       const bucket = runtime.supabase.bucket;
@@ -556,6 +637,9 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         .slice(0, 32);
       const savedName = `${baseName}_${Date.now()}.${ext}`;
       const bytes = decodeBase64ToBytes(match[2]);
+      if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+        throw new HttpApiError(413, 'Ukuran file gambar terlalu besar (maksimal 5 MB).');
+      }
 
       const { url: publicUrl } = await uploadBytesToSupabaseStorage(
         sb,
@@ -579,9 +663,11 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       response = jsonResponse({ url: publicUrl, storage: 'supabase' }, 200, corsHeaders, trace);
     } else if (segments.length === 1 && segments[0] === 'reset' && method === 'POST') {
       const sb = requireSupabase(runtime);
-      const master = await isActorMaster(sb, actor, actorId);
-      if (!master) {
-        throw new HttpApiError(403, 'Akses ditolak: Reset database hanya boleh dilakukan oleh akun Master.');
+      if (!verifiedActor?.isMaster) {
+        throw new HttpApiError(
+          403,
+          'Akses ditolak: Reset database hanya boleh dilakukan oleh akun Master.'
+        );
       }
       const txId = crypto.randomUUID();
       try {
@@ -639,10 +725,11 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       const sb = requireSupabase(runtime);
       const txId = crypto.randomUUID();
       const body = (await readJsonBody(request)) as Partial<StoreProfile>;
-      const master = await isActorMaster(sb, actor, actorId);
+      const master = Boolean(verifiedActor?.isMaster);
       if (!master) {
         delete body.initialCapital;
         delete body.initialCapitalDate;
+        delete body.bankInfo;
       }
 
       try {
@@ -680,7 +767,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         });
 
         response = jsonResponse(
-          master ? afterProfile : { ...afterProfile, initialCapital: 0 },
+          master ? afterProfile : { ...afterProfile, initialCapital: 0, bankInfo: '' },
           200,
           corsHeaders,
           trace,
@@ -707,6 +794,12 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
       }
     } else if (segments[0] === 'transactions') {
       const sb = requireSupabase(runtime);
+      if (!verifiedActor?.isMaster) {
+        throw new HttpApiError(
+          403,
+          'Akses ditolak: Riwayat transaksi, arsip backup, dan rollback hanya untuk akun Master.'
+        );
+      }
 
       if (segments.length === 2 && segments[1] === 'status' && method === 'GET') {
         const status = await getWorkerTransactionSystemStatus(sb, runtime);
@@ -745,22 +838,37 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           getWorkerTransactionSystemStatus(sb, runtime),
         ]);
 
+        const safeTx = transactions.map((e) => ({
+          ...e,
+          before: e.before !== undefined ? scrubSensitiveFields(e.before) : undefined,
+          after: e.after !== undefined ? scrubSensitiveFields(e.after) : undefined,
+        }));
+
         logger.dbOp({
           operation: 'GET',
           collection: 'db_transaction_logs',
           storageMode: 'supabase',
           trace,
           durationMs: performance.now() - startedAt,
-          rowCount: transactions.length,
+          rowCount: safeTx.length,
         });
 
-        response = jsonResponse({ transactions, status }, 200, corsHeaders, trace);
+        response = jsonResponse({ transactions: safeTx, status }, 200, corsHeaders, trace);
       } else if (segments.length === 2 && method === 'GET') {
         const entry = await getWorkerTransactionById(sb, runtime, segments[1]);
         if (!entry) {
           throw new HttpApiError(404, 'Transaksi tidak ditemukan.');
         }
-        response = jsonResponse(entry, 200, corsHeaders, trace);
+        response = jsonResponse(
+          {
+            ...entry,
+            before: entry.before !== undefined ? scrubSensitiveFields(entry.before) : undefined,
+            after: entry.after !== undefined ? scrubSensitiveFields(entry.after) : undefined,
+          },
+          200,
+          corsHeaders,
+          trace
+        );
       } else if (segments.length === 3 && segments[2] === 'rollback' && method === 'POST') {
         const targetTxId = segments[1];
         const rollbackTxId = crypto.randomUUID();
@@ -863,15 +971,25 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           recordId: target.recordId,
           durationMs,
           status: 200,
-          dbData: restoredData,
+          dbData: scrubSensitiveFields(restoredData),
           meta: { rolledBackTargetTxId: targetTxId, originalAction: target.action },
         });
 
         response = jsonResponse(
           {
             ok: true,
-            rollbackTx: rollbackEntry,
-            restored: restoredData,
+            rollbackTx: {
+              ...rollbackEntry,
+              before:
+                rollbackEntry.before !== undefined
+                  ? scrubSensitiveFields(rollbackEntry.before)
+                  : undefined,
+              after:
+                rollbackEntry.after !== undefined
+                  ? scrubSensitiveFields(rollbackEntry.after)
+                  : undefined,
+            },
+            restored: scrubSensitiveFields(restoredData),
           },
           200,
           corsHeaders,
@@ -887,11 +1005,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
     } else if (segments.length >= 1 && segments.length <= 2 && COLLECTION_SET.has(segments[0])) {
       const sb = requireSupabase(runtime);
       const key = segments[0] as CollectionKey;
+      const master = Boolean(verifiedActor?.isMaster);
 
       if (segments.length === 1 && method === 'GET') {
-        const master = await isActorMaster(sb, actor, actorId);
-        if (key === 'expenses' && !master) {
-          throw new HttpApiError(403, 'Akses ditolak: Laporan keuangan hanya untuk role Master.');
+        if ((key === 'expenses' || key === 'users') && !master) {
+          throw new HttpApiError(
+            403,
+            'Akses ditolak: Data keuangan & akun pengguna hanya untuk role Master.'
+          );
         }
         let list = await listCollectionFromSupabase(sb, key);
         if (key === 'users') {
@@ -918,17 +1039,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const txId = crypto.randomUUID();
         const payload = await readJsonBody(request);
         try {
-          if (key === 'expenses' || key === 'paymentMethods') {
-            const master = await isActorMaster(sb, actor, actorId);
-            if (!master) {
-              throw new HttpApiError(
-                403,
-                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
-              );
-            }
+          if ((key === 'expenses' || key === 'paymentMethods') && !master) {
+            throw new HttpApiError(
+              403,
+              'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+            );
           }
           if (key === 'users') {
-            await enforceSingleMasterUserRules(sb, actor, actorId, 'create', undefined, payload);
+            await enforceSingleMasterUserRules(sb, master, 'create', undefined, payload);
           }
 
           const created = (await createCollectionItemInSupabase(
@@ -987,7 +1105,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             status: 'FAILED',
             durationMs: performance.now() - startedAt,
             summary: `Gagal tambah ${key}`,
-            after: payload,
+            after: scrubSensitiveFields(payload),
             errorMessage: err instanceof Error ? err.message : String(err),
           });
           throw err;
@@ -997,17 +1115,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const id = segments[1];
         const payload = await readJsonBody(request);
         try {
-          if (key === 'expenses' || key === 'paymentMethods') {
-            const master = await isActorMaster(sb, actor, actorId);
-            if (!master) {
-              throw new HttpApiError(
-                403,
-                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
-              );
-            }
+          if ((key === 'expenses' || key === 'paymentMethods') && !master) {
+            throw new HttpApiError(
+              403,
+              'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+            );
           }
           if (key === 'users') {
-            await enforceSingleMasterUserRules(sb, actor, actorId, 'update', id, payload);
+            await enforceSingleMasterUserRules(sb, master, 'update', id, payload);
           }
 
           const { before: beforeRec, after: afterRec } = await updateCollectionItemInSupabase(
@@ -1050,7 +1165,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             status: 200,
             rowCount: 1,
             payload,
-            dbData: { before: beforeRec, after: safeAfter },
+            dbData: { before: scrubSensitiveFields(beforeRec), after: safeAfter },
           });
 
           response = jsonResponse(safeAfter, 200, corsHeaders, trace, {
@@ -1068,7 +1183,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             status: 'FAILED',
             durationMs: performance.now() - startedAt,
             summary: `Gagal update ${key} (${id})`,
-            after: payload,
+            after: scrubSensitiveFields(payload),
             errorMessage: err instanceof Error ? err.message : String(err),
           });
           throw err;
@@ -1077,17 +1192,14 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
         const txId = crypto.randomUUID();
         const id = segments[1];
         try {
-          if (key === 'expenses' || key === 'paymentMethods') {
-            const master = await isActorMaster(sb, actor, actorId);
-            if (!master) {
-              throw new HttpApiError(
-                403,
-                'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
-              );
-            }
+          if ((key === 'expenses' || key === 'paymentMethods') && !master) {
+            throw new HttpApiError(
+              403,
+              'Akses ditolak: Data & laporan keuangan hanya untuk role Master.'
+            );
           }
           if (key === 'users') {
-            await enforceSingleMasterUserRules(sb, actor, actorId, 'delete', id);
+            await enforceSingleMasterUserRules(sb, master, 'delete', id);
           }
 
           const { snapshot } = await deleteCollectionItemInSupabase(sb, key, id);
@@ -1127,7 +1239,7 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
             durationMs,
             status: 200,
             rowCount: 1,
-            dbData: snapshot,
+            dbData: scrubSensitiveFields(snapshot),
           });
 
           response = jsonResponse(

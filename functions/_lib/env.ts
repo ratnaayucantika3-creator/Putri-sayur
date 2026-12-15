@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { config as sharedServerConfig } from '../../server/config';
+import { hashPassword } from '../../server/passwordHash';
 import { todayISO } from '../../shared/formatters';
 import type { DatabaseState } from '../../shared/types';
 
@@ -11,6 +12,7 @@ export interface WorkerEnv {
   SUPABASE_PUBLISHABLE_KEY?: string;
   SUPABASE_STORAGE_BUCKET?: string;
   SERVICE_NAME?: string;
+  AUTH_SECRET?: string;
   NODE_ENV?: string;
   CORS_ORIGINS?: string;
   DB_CACHE_TTL_MS?: string;
@@ -28,6 +30,7 @@ export interface WorkerEnv {
 
 export interface RuntimeConfig {
   serviceName: string;
+  authSecret: string;
   nodeEnv: string;
   corsOrigins: '*' | string[];
   supabase: {
@@ -108,7 +111,8 @@ export function parseRuntimeEnv(env: WorkerEnv): RuntimeConfig {
   const bootPass = env.BOOTSTRAP_ADMIN_PASSWORD?.trim() || '';
 
   return {
-    serviceName: env.SERVICE_NAME?.trim() || 'putri-sayur-api',
+    serviceName: env.SERVICE_NAME?.trim() || 'segar-erp-api',
+    authSecret: env.AUTH_SECRET?.trim() || '',
     nodeEnv: env.NODE_ENV?.trim() || 'production',
     corsOrigins,
     supabase: {
@@ -116,12 +120,7 @@ export function parseRuntimeEnv(env: WorkerEnv): RuntimeConfig {
       serviceKey,
       anonKey,
       bucket,
-      isConfigured: Boolean(
-        supabaseUrl &&
-          serviceKey &&
-          !supabaseUrl.includes('YOUR_PROJECT_REF') &&
-          !serviceKey.includes('YOUR_SUPABASE')
-      ),
+      isConfigured: Boolean(/^https?:\/\//i.test(supabaseUrl) && serviceKey.length > 0),
     },
     db: {
       cacheTtlMs: parseNum(env.DB_CACHE_TTL_MS, 0, 0),
@@ -285,9 +284,10 @@ export function createEmptyWorkerDatabaseState(runtime: RuntimeConfig): Database
         {
           id: crypto.randomUUID(),
           username: runtime.bootstrapAdmin.username,
-          password: runtime.bootstrapAdmin.password,
+          password: hashPassword(runtime.bootstrapAdmin.password),
           fullName: runtime.bootstrapAdmin.fullName,
           role: runtime.bootstrapAdmin.role,
+          isActive: true,
         },
       ]
     : [];

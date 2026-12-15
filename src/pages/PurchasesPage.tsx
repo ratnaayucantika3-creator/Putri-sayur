@@ -204,11 +204,6 @@ export function PurchasesPage({
     [allCategories]
   );
 
-  const unitOptions = useMemo<SelectOption[]>(
-    () => db.units.map((u) => ({ value: u.name, label: u.name, sublabel: u.description })),
-    [db.units]
-  );
-
   const nextPurchaseNumber = () => {
     const ym = todayISO().slice(0, 7).replace('-', '');
     return `BELI-${ym}-${String(db.purchases.length + 1).padStart(3, '0')}`;
@@ -952,15 +947,16 @@ export function PurchasesPage({
                             />
                           </td>
                           <td className="p-2">
-                            <SearchableSelect
-                              compact
-                              autoFilled={Boolean(line.productId && line.unit)}
-                              options={unitOptions}
-                              value={line.unit}
-                              placeholder="Satuan..."
-                              searchPlaceholder="Cari satuan..."
-                              onChange={(val) => updateLine(idx, { unit: val })}
-                            />
+                            <div
+                              title="Satuan otomatis mengikuti pengaturan katalog barang"
+                              className={`w-full px-2.5 py-1.5 text-xs text-center font-semibold rounded-xl border select-none ${
+                                line.unit
+                                  ? 'field-auto'
+                                  : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#94A3B8]'
+                              }`}
+                            >
+                              {line.unit || 'Otomatis'}
+                            </div>
                           </td>
                           <td className="p-2">
                             <CurrencyInput
@@ -991,7 +987,7 @@ export function PurchasesPage({
               </table>
             </div>
 
-            <div className="flex items-center justify-between bg-[#059669] text-white rounded-2xl px-6 py-4">
+            <div className="flex items-center justify-between bg-[#0F172A] text-white rounded-2xl px-6 py-4">
               <div>
                 <p className="text-[11px] text-[#94A3B8] uppercase">Total Pembelanjaan Stok</p>
                 <p className="text-xs text-[#CBD5E1] mt-0.5">
@@ -1136,7 +1132,7 @@ export function PurchasesPage({
               </div>
             ) : (
               selectedPurchaseForPay && (
-                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#059669] text-white text-xs">
+                <div className="mt-2 flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0F172A] text-white text-xs">
                   <span className="text-[#CBD5E1]">Sisa Utang Setelah Pembayaran Ini:</span>
                   <span className="font-mono font-bold text-sm text-[#6EE7B7] tabular-nums">
                     {remainingDebtAfterPay === 0 && spAmount > 0

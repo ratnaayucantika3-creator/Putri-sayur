@@ -56,7 +56,6 @@ interface EditableLine {
   category: ProductCategory;
   productId: string;
   unit: string;
-  unitUnlocked: boolean;
   qty: number;
   catalogPrice: number;
   priceFromCustomer: boolean;
@@ -276,11 +275,6 @@ export function OrdersPage({
     return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
   }, [db.pics, db.users]);
 
-  const unitOptions = useMemo<SelectOption[]>(
-    () => db.units.map((u) => ({ value: u.name, label: u.name, sublabel: u.description })),
-    [db.units]
-  );
-
   const categoryOptions = useMemo<SelectOption[]>(
     () => allCategories.map((c) => ({ value: c, label: c })),
     [allCategories]
@@ -317,7 +311,6 @@ export function OrdersPage({
     category,
     productId: '',
     unit: '',
-    unitUnlocked: false,
     qty: 0,
     catalogPrice: 0,
     priceFromCustomer: false,
@@ -356,7 +349,6 @@ export function OrdersPage({
         category: item.category,
         productId: item.productId,
         unit: item.unit,
-        unitUnlocked: false,
         qty: item.qty,
         catalogPrice: item.catalogPrice,
         priceFromCustomer: false,
@@ -390,7 +382,7 @@ export function OrdersPage({
         if (!resolved) return row;
         return {
           ...row,
-          unit: row.unitUnlocked ? row.unit : resolved.unit,
+          unit: resolved.unit,
           catalogPrice: resolved.price,
           priceFromCustomer: resolved.fromCustomer,
         };
@@ -409,7 +401,6 @@ export function OrdersPage({
           next.unit = '';
           next.catalogPrice = 0;
           next.priceFromCustomer = false;
-          next.unitUnlocked = false;
         }
 
         if (patch.productId && patch.productId !== row.productId) {
@@ -420,7 +411,6 @@ export function OrdersPage({
             next.catalogPrice = resolved?.price ?? prod.catalogPrice;
             next.priceFromCustomer = Boolean(resolved?.fromCustomer);
             next.category = prod.category;
-            next.unitUnlocked = false;
           }
         }
         return next;
@@ -446,6 +436,7 @@ export function OrdersPage({
       .filter((l) => l.productId && l.qty > 0)
       .map((l) => {
         const prod = db.products.find((p) => p.id === l.productId);
+        const resolved = lookupCustomerPrice(customerName, l.productId);
         const price = Number(l.catalogPrice) || 0;
         const qty = Number(l.qty) || 0;
         return {
@@ -453,7 +444,7 @@ export function OrdersPage({
           productId: l.productId,
           productName: prod?.name || 'Barang',
           category: prod?.category || l.category,
-          unit: l.unit || prod?.unit || db.units[0]?.name || '',
+          unit: resolved?.unit || prod?.unit || l.unit || db.units[0]?.name || '',
           qty,
           catalogPrice: price,
           subtotal: price * qty,
@@ -1212,17 +1203,16 @@ export function OrdersPage({
                             />
                           </td>
                           <td className="p-2">
-                            <SearchableSelect
-                              compact
-                              autoFilled={Boolean(line.productId && line.unit && !line.unitUnlocked)}
-                              options={unitOptions}
-                              value={line.unit}
-                              placeholder="Satuan..."
-                              searchPlaceholder="Cari satuan..."
-                              onChange={(val) =>
-                                updateLine(idx, { unit: val, unitUnlocked: true })
-                              }
-                            />
+                            <div
+                              title="Satuan otomatis mengikuti pengaturan katalog / harga customer"
+                              className={`w-full px-2.5 py-1.5 text-xs text-center font-semibold rounded-xl border select-none ${
+                                line.unit
+                                  ? 'field-auto'
+                                  : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#94A3B8]'
+                              }`}
+                            >
+                              {line.unit || 'Otomatis'}
+                            </div>
                           </td>
                           <td className="p-2">
                             <CurrencyInput
@@ -1255,7 +1245,7 @@ export function OrdersPage({
               </table>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#059669] text-white rounded-2xl px-6 py-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#0F172A] text-white rounded-2xl px-6 py-4">
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-[#94A3B8]">
                   Total Keseluruhan Pesanan (Harga × Qty)

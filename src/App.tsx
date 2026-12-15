@@ -66,6 +66,7 @@ const AUTH_STORAGE_KEY = 'segarledger_auth_user';
 const MASTER_ONLY_TABS = new Set([
   'settings_paymentMethods',
   'settings_users',
+  'settings_transactions',
   'expenses',
   'cashflow',
   'balance',
@@ -92,7 +93,13 @@ export function App() {
   const [authUser, setAuthUser] = useState<AuthSession | null>(() => {
     try {
       const saved = localStorage.getItem(AUTH_STORAGE_KEY);
-      return saved ? (JSON.parse(saved) as AuthSession) : null;
+      if (!saved) return null;
+      const parsed = JSON.parse(saved) as AuthSession;
+      if (!parsed?.id || !parsed?.username || !parsed?.token) {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -367,12 +374,18 @@ export function App() {
     setEntryLoading((prev) => ({ ...prev, active: false }));
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     localStorage.removeItem(AUTH_STORAGE_KEY);
     api.resetSyncCache();
     setAuthUser(null);
     setDb(null);
-  };
+    setEntryLoading((prev) => ({ ...prev, active: false }));
+  }, []);
+
+  useEffect(() => {
+    api.setUnauthorizedHandler(handleLogout);
+    return () => api.setUnauthorizedHandler(null);
+  }, [handleLogout]);
 
   const unpaidCount = orderSummaries.filter((o) => o.remainingAmount > 0).length;
   const unpaidSupplierCount = purchaseSummaries.filter((p) => p.remainingDebt > 0).length;
@@ -440,7 +453,9 @@ export function App() {
         { key: 'settings_pics', label: 'Master PIC' },
         ...(canViewFinance ? [{ key: 'settings_users', label: 'Akun Login (Master)' }] : []),
         { key: 'settings_profile', label: 'Profil & Logo Toko' },
-        { key: 'settings_transactions', label: 'Transaksi & Rollback' },
+        ...(canViewFinance
+          ? [{ key: 'settings_transactions', label: 'Transaksi & Rollback' }]
+          : []),
       ],
     },
   ];
@@ -1031,10 +1046,13 @@ export function App() {
 
           {settingsSection &&
             (canViewFinance ||
-              (settingsSection !== 'paymentMethods' && settingsSection !== 'users')) && (
+              (settingsSection !== 'paymentMethods' &&
+                settingsSection !== 'users' &&
+                settingsSection !== 'transactions')) && (
             <SettingsPage
               activeSection={settingsSection}
               db={db}
+              isMaster={canViewFinance}
               onCreate={(col, data) => handleCreate(col, data)}
               onUpdate={(col, id, data) => handleUpdate(col, id, data)}
               onDelete={(col, id) => handleDelete(col, id)}

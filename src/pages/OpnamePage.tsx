@@ -588,7 +588,7 @@ export function OpnamePage({
                   {liveFormSummary.gain > 0 ? `+ ${formatRupiah(liveFormSummary.gain)}` : 'Rp 0'}
                 </p>
               </div>
-              <div className="p-3.5 rounded-xl bg-[#059669] text-white">
+              <div className="p-3.5 rounded-xl bg-[#0F172A] text-white">
                 <p className="text-[11px] text-[#94A3B8]">Dampak Bersih Dokumen Ini</p>
                 <p className="text-base font-mono font-bold tabular-nums mt-0.5 text-[#6EE7B7]">
                   {liveFormSummary.net < 0
@@ -699,7 +699,7 @@ export function OpnamePage({
                       {bd.gain > 0 ? `+ ${formatRupiah(bd.gain)}` : 'Rp 0'}
                     </p>
                   </div>
-                  <div className="p-3.5 rounded-xl bg-[#059669] text-white">
+                  <div className="p-3.5 rounded-xl bg-[#0F172A] text-white">
                     <p className="text-xs text-[#94A3B8]">Dampak Bersih</p>
                     <p className="font-mono font-bold tabular-nums mt-0.5 text-[#6EE7B7]">
                       {bd.net < 0

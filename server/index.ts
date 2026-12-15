@@ -55,6 +55,17 @@ import {
 } from './realtimeWatcher';
 import { hashPassword, maskPasswordHash, verifyPassword } from './passwordHash';
 import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  extractBearerToken,
+  recordLoginFailure,
+  resolveAuthSecret,
+  scrubSensitiveFields,
+  SECURITY_RESPONSE_HEADERS,
+  signAuthToken,
+  verifyAuthToken,
+} from './authToken';
+import {
   getBackupFilePath,
   getTransactionById,
   getTransactionSystemStatus,
@@ -68,6 +79,15 @@ import {
 
 const app = express();
 
+const AUTH_SECRET = resolveAuthSecret(config.authSecret, config.supabase.serviceKey);
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+app.use((_req, res, next) => {
+  for (const [k, v] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+    res.setHeader(k, v);
+  }
+  next();
+});
 app.use(
   cors({
     origin: config.corsOrigins,
@@ -198,7 +218,9 @@ function redactStateForNonMaster(state: DatabaseState): DatabaseState {
     profile: {
       ...state.profile,
       initialCapital: 0,
+      bankInfo: '',
     },
+    users: [],
     paymentMethods: (state.paymentMethods || []).map((pm) => ({
       ...pm,
       openingBalance: 0,
@@ -206,6 +228,93 @@ function redactStateForNonMaster(state: DatabaseState): DatabaseState {
     expenses: [],
   };
 }
+
+async function resolveVerifiedActor(
+  req: express.Request,
+  sb: ReturnType<typeof getSupabaseAdmin>
+): Promise<{ id: string; username: string; role: string; isMaster: boolean } | null> {
+  const token = extractBearerToken(req.headers.authorization);
+  if (!token) return null;
+  const claims = verifyAuthToken(token, AUTH_SECRET);
+  if (!claims) return null;
+
+  if (sb) {
+    const cachedUsers = getCachedUsers();
+    if (cachedUsers) {
+      const matched = cachedUsers.find((u) => u.id === claims.sub);
+      if (matched) {
+        if (matched.isActive === false) return null;
+        return {
+          id: matched.id,
+          username: matched.username,
+          role: matched.role,
+          isMaster: isMasterRole(matched.role),
+        };
+      }
+    }
+    const { data, error } = await sb
+      .from('app_users')
+      .select('id, username, role, is_active')
+      .eq('id', claims.sub)
+      .maybeSingle();
+    if (error || !data || data.is_active === false) return null;
+    const role = String(data.role || 'Admin');
+    return {
+      id: String(data.id),
+      username: String(data.username),
+      role,
+      isMaster: isMasterRole(role),
+    };
+  }
+
+  const users = loadDatabase().users || [];
+  const matched = users.find((u) => u.id === claims.sub);
+  if (!matched || matched.isActive === false) return null;
+  return {
+    id: matched.id,
+    username: matched.username,
+    role: matched.role,
+    isMaster: isMasterRole(matched.role),
+  };
+}
+
+app.use('/api', async (req, res, next) => {
+  const cleanPath = req.path.replace(/\/+$/, '') || '/';
+  if (
+    req.method === 'OPTIONS' ||
+    (req.method === 'GET' && (cleanPath === '/' || cleanPath === '/health' || cleanPath === '/public/profile')) ||
+    (req.method === 'POST' && cleanPath === '/auth/login')
+  ) {
+    return next();
+  }
+
+  try {
+    const sb = await getActiveSupabase();
+    const verified = await resolveVerifiedActor(req, sb);
+    if (!verified) {
+      return res.status(401).json({
+        error: 'Sesi login tidak valid atau sudah kedaluwarsa. Silakan login kembali.',
+      });
+    }
+    if (req.trace) {
+      req.trace.actor = verified.username;
+      req.trace.actorId = verified.id;
+    }
+    if (
+      (cleanPath.startsWith('/transactions') || cleanPath === '/reset') &&
+      !verified.isMaster
+    ) {
+      return res.status(403).json({
+        error: 'Akses ditolak: Menu & aksi ini hanya boleh diakses oleh akun Master.',
+      });
+    }
+    return next();
+  } catch {
+    return res.status(401).json({
+      error: 'Gagal memverifikasi sesi login. Silakan login kembali.',
+    });
+  }
+});
 
 function handleApiError(
   req: express.Request,
@@ -269,6 +378,9 @@ app.post('/api/upload', async (req, res) => {
       .slice(0, 32);
     const savedName = `${baseName}_${Date.now()}.${ext}`;
     const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > MAX_UPLOAD_BYTES) {
+      throw new HttpApiError(413, 'Ukuran file gambar terlalu besar (maksimal 5 MB).');
+    }
 
     const supabaseUrl = await uploadToSupabaseStorage(buffer, savedName, contentType, 'uploads');
     if (supabaseUrl) {
@@ -310,30 +422,50 @@ app.post('/api/upload', async (req, res) => {
   }
 });
 
-app.get('/api/health', async (_req, res) => {
+app.get('/api/health', async (req, res) => {
   const health = await checkSupabaseHealth();
   lastHealth = health;
   lastHealthCheckAt = Date.now();
-  const txStatus = getTransactionSystemStatus();
+  const sb = health.dbReady ? getSupabaseAdmin() : null;
+  const verified = await resolveVerifiedActor(req, sb);
+
+  if (verified?.isMaster) {
+    const txStatus = getTransactionSystemStatus();
+    return res.json({
+      ok: true,
+      service: config.serviceName,
+      env: config.nodeEnv,
+      databaseMode: health.dbReady ? 'supabase' : 'local-json',
+      storageMode: health.storageReady ? 'supabase-storage' : 'local-uploads',
+      atomicRpcEnabled: health.txRpcReady,
+      supabase: health,
+      cache: getCacheDiagnostics(),
+      realtime: getServerRealtimeInfo(),
+      transactions: {
+        activeEntryCount: txStatus.activeEntryCount,
+        ledgerSizeMb: txStatus.ledgerSizeMb,
+        oldestEntryAgeDays: txStatus.oldestEntryAgeDays,
+        archiveAfterDays: txStatus.archiveAfterDays,
+        diskUsedPercent: txStatus.disk.usedPercent,
+        diskNearFull: txStatus.disk.isNearFull,
+        backupCount: txStatus.backups.length,
+      },
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   res.json({
     ok: true,
     service: config.serviceName,
-    env: config.nodeEnv,
     databaseMode: health.dbReady ? 'supabase' : 'local-json',
     storageMode: health.storageReady ? 'supabase-storage' : 'local-uploads',
     atomicRpcEnabled: health.txRpcReady,
-    supabase: health,
-    cache: getCacheDiagnostics(),
-    realtime: getServerRealtimeInfo(),
-    transactions: {
-      activeEntryCount: txStatus.activeEntryCount,
-      ledgerSizeMb: txStatus.ledgerSizeMb,
-      oldestEntryAgeDays: txStatus.oldestEntryAgeDays,
-      archiveAfterDays: txStatus.archiveAfterDays,
-      diskUsedPercent: txStatus.disk.usedPercent,
-      diskNearFull: txStatus.disk.isNearFull,
-      backupCount: txStatus.backups.length,
+    supabase: {
+      configured: health.configured,
+      dbReady: health.dbReady,
+      storageReady: health.storageReady,
+      txRpcReady: health.txRpcReady,
+      txLogTableReady: health.txLogTableReady,
     },
     timestamp: new Date().toISOString(),
   });
@@ -354,8 +486,17 @@ app.get('/api/public/profile', async (req, res) => {
 
     const rawProfile = sb ? await getCachedProfileFromSupabase(sb) : loadDatabase().profile;
     const publicProfile: StoreProfile = {
-      ...rawProfile,
+      storeName: rawProfile.storeName || '',
+      tagline: rawProfile.tagline || '',
+      logoUrl: rawProfile.logoUrl || undefined,
+      address: rawProfile.address || '',
+      phone: '',
+      email: '',
+      bankInfo: '',
+      signerName: '',
+      signerTitle: '',
       initialCapital: 0,
+      initialCapitalDate: '',
     };
 
     logger.dbOp({
@@ -471,6 +612,17 @@ app.post('/api/auth/login', async (req, res) => {
       throw new HttpApiError(400, 'Username dan password wajib diisi.');
     }
 
+    const clientIp = req.trace?.cfConnectingIp || req.ip || 'local';
+    const rateKey = `${clientIp}:${username.toLowerCase()}`;
+    const rateCheck = checkLoginRateLimit(rateKey);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      throw new HttpApiError(
+        429,
+        `Terlalu banyak percobaan login gagal. Coba lagi dalam ${rateCheck.retryAfterSec} detik.`
+      );
+    }
+
     let user: { id: string; username: string; fullName: string; role: string } | null = null;
 
     if (sb) {
@@ -520,8 +672,12 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     if (!user) {
+      recordLoginFailure(rateKey);
       throw new HttpApiError(401, 'Username atau password salah. Silakan periksa kembali.');
     }
+
+    clearLoginFailures(rateKey);
+    const token = signAuthToken(user, AUTH_SECRET);
 
     logger.dbOp({
       operation: 'POST',
@@ -536,7 +692,7 @@ app.post('/api/auth/login', async (req, res) => {
       dbData: { username: user.username, fullName: user.fullName, role: user.role },
     });
 
-    res.json({ ok: true, user });
+    res.json({ ok: true, user, token });
   } catch (err) {
     handleApiError(req, res, err, {
       operation: 'POST',
@@ -644,16 +800,24 @@ app.put('/api/profile', async (req, res) => {
   const actor = req.trace?.actor || 'anonymous';
 
   try {
+    const profIsMaster = await isActorMaster(sb, actor, req.trace?.actorId);
+    const profilePatch = { ...(req.body || {}) } as Partial<StoreProfile>;
+    if (!profIsMaster) {
+      delete profilePatch.initialCapital;
+      delete profilePatch.initialCapitalDate;
+      delete profilePatch.bankInfo;
+    }
+
     let beforeProfile: StoreProfile;
     let afterProfile: StoreProfile;
 
     if (sb) {
-      const updated = await updateProfileInSupabase(sb, req.body || {});
+      const updated = await updateProfileInSupabase(sb, profilePatch);
       beforeProfile = updated.before;
       afterProfile = updated.after;
     } else {
       const txRes = await runLocalTransaction((draft) => {
-        draft.profile = { ...draft.profile, ...(req.body || {}) };
+        draft.profile = { ...draft.profile, ...profilePatch };
         return draft.profile;
       });
       beforeProfile = txRes.before.profile;
@@ -694,10 +858,13 @@ app.put('/api/profile', async (req, res) => {
     });
 
     if (!sb) invalidateSupabaseCache('local-profile');
-    const profMaster = await isActorMaster(sb, actor, req.trace?.actorId);
     res.setHeader('x-tx-id', txId);
-    attachStateVersionHeaders(res, profMaster ? 'master' : 'admin');
-    res.json(afterProfile);
+    attachStateVersionHeaders(res, profIsMaster ? 'master' : 'admin');
+    res.json(
+      profIsMaster
+        ? afterProfile
+        : { ...afterProfile, initialCapital: 0, bankInfo: '' }
+    );
   } catch (err) {
     await recordTransaction(
       {
@@ -816,10 +983,13 @@ function registerCollectionRoutes(key: CollectionKey) {
     const sb = await getActiveSupabase();
     const storageMode = sb ? 'supabase' : 'local-json';
     try {
-      if (key === 'expenses') {
+      if (key === 'expenses' || key === 'users') {
         const master = await isActorMaster(sb, req.trace?.actor, req.trace?.actorId);
         if (!master) {
-          throw new HttpApiError(403, 'Akses ditolak: Laporan keuangan hanya dapat diakses oleh role Master.');
+          throw new HttpApiError(
+            403,
+            'Akses ditolak: Data keuangan & akun pengguna hanya dapat diakses oleh role Master.'
+          );
         }
       }
 
@@ -992,7 +1162,7 @@ function registerCollectionRoutes(key: CollectionKey) {
           status: 'FAILED',
           durationMs: performance.now() - startedAt,
           summary: `Gagal tambah ${key}`,
-          after: payload,
+          after: scrubSensitiveFields(payload),
           errorMessage: err instanceof Error ? err.message : String(err),
         },
         sb
@@ -1159,7 +1329,7 @@ function registerCollectionRoutes(key: CollectionKey) {
           status: 'FAILED',
           durationMs: performance.now() - startedAt,
           summary: `Gagal update ${key} (${id})`,
-          after: payload,
+          after: scrubSensitiveFields(payload),
           errorMessage: err instanceof Error ? err.message : String(err),
         },
         sb
@@ -1366,7 +1536,12 @@ app.get('/api/transactions', (req, res) => {
     durationMs: performance.now() - startedAt,
     rowCount: list.length,
   });
-  res.json({ transactions: list, status: getTransactionSystemStatus() });
+  const safeList = list.map((e) => ({
+    ...e,
+    before: e.before !== undefined ? scrubSensitiveFields(e.before) : undefined,
+    after: e.after !== undefined ? scrubSensitiveFields(e.after) : undefined,
+  }));
+  res.json({ transactions: safeList, status: getTransactionSystemStatus() });
 });
 
 app.get('/api/transactions/:txId', (req, res) => {
@@ -1374,7 +1549,11 @@ app.get('/api/transactions/:txId', (req, res) => {
   if (!entry) {
     return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
   }
-  res.json(entry);
+  res.json({
+    ...entry,
+    before: entry.before !== undefined ? scrubSensitiveFields(entry.before) : undefined,
+    after: entry.after !== undefined ? scrubSensitiveFields(entry.after) : undefined,
+  });
 });
 
 app.post('/api/transactions/:txId/rollback', async (req, res) => {
@@ -1562,8 +1741,18 @@ app.post('/api/transactions/:txId/rollback', async (req, res) => {
     attachStateVersionHeaders(res, rbMaster ? 'master' : 'admin');
     res.json({
       ok: true,
-      rollbackTx: rollbackEntry,
-      restored: restoredData,
+      rollbackTx: {
+        ...rollbackEntry,
+        before:
+          rollbackEntry.before !== undefined
+            ? scrubSensitiveFields(rollbackEntry.before)
+            : undefined,
+        after:
+          rollbackEntry.after !== undefined
+            ? scrubSensitiveFields(rollbackEntry.after)
+            : undefined,
+      },
+      restored: scrubSensitiveFields(restoredData),
     });
   } catch (err) {
     handleApiError(req, res, err, {

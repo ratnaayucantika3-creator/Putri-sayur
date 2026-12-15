@@ -333,12 +333,13 @@ export function TransactionHistoryPanel({
                     {formatBytes(b.sizeBytes)} • Pemicu: <strong>{b.reason}</strong>
                   </p>
                 </div>
-                <a
-                  href={api.getBackupDownloadUrl(b.filename)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#CBD5E1] text-[#0F172A] hover:bg-[#F8FAFC]"
+                <button
+                  type="button"
+                  onClick={() => api.downloadBackup(b.filename).catch(() => {})}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl border border-[#CBD5E1] text-[#0F172A] hover:bg-[#F8FAFC] cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" /> Download
-                </a>
+                </button>
               </div>
             ))}
           </div>

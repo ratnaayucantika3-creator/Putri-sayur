@@ -21,6 +21,7 @@ export interface AuthSession {
   username: string;
   fullName: string;
   role: string;
+  token?: string;
 }
 
 export function DaysheetCopyright({
@@ -92,7 +93,7 @@ export function LoginPage({
     setLoading(true);
     try {
       const res = await api.login(username.trim(), password);
-      onLoginSuccess(res.user);
+      onLoginSuccess({ ...res.user, token: res.token });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login gagal. Periksa username & password.');
       setShakeKey((k) => k + 1);

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { DatabaseState } from '../shared/types';
 import { todayISO } from '../shared/formatters';
 import { config } from './config';
+import { hashPassword } from './passwordHash';
 
 function getDbPath(): string {
   return path.join(config.dataDir, 'database.json');
@@ -15,9 +16,10 @@ export function createEmptyDatabaseState(): DatabaseState {
         {
           id: crypto.randomUUID(),
           username: config.bootstrapAdmin.username,
-          password: config.bootstrapAdmin.password,
+          password: hashPassword(config.bootstrapAdmin.password),
           fullName: config.bootstrapAdmin.fullName,
           role: config.bootstrapAdmin.role,
+          isActive: true,
         },
       ]
     : [];
