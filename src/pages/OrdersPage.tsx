@@ -31,6 +31,10 @@ import { DecimalInput } from '../components/DecimalInput';
 import { SearchableSelect, type SelectOption } from '../components/SearchableSelect';
 import { SuratJalanModal } from '../components/SuratJalanModal';
 import {
+  computeFifoInventory,
+  validateOrderStockAvailability,
+} from '../../shared/financeEngine';
+import {
   normalizeProductName,
   PRODUCT_CATEGORY_PRESETS,
   type DatabaseState,
@@ -61,6 +65,7 @@ interface EditableLine {
   priceFromCustomer: boolean;
   buyerPic: string;
   fulfillmentStatus: OrderItemFulfillmentStatus;
+  shortfallNote: string;
 }
 
 export function OrdersPage({
@@ -153,6 +158,14 @@ export function OrdersPage({
     return map;
   }, [db.products, allCategories]);
 
+  const activeInventoryByProduct = useMemo(() => {
+    if (!editingOrder) return inventoryByProduct;
+    return computeFifoInventory({
+      ...db,
+      orders: db.orders.filter((o) => o.id !== editingOrder.id),
+    }).inventoryByProduct;
+  }, [db, editingOrder, inventoryByProduct]);
+
   const productOptionsByCat = useMemo(() => {
     const res: Record<string, SelectOption[]> = {};
     for (const [cat, prods] of Object.entries(productsByCategory)) {
@@ -160,11 +173,12 @@ export function OrdersPage({
         const custInfo = customerName ? lookupCustomerPrice(customerName, p.id) : null;
         const effectivePrice = custInfo ? custInfo.price : p.catalogPrice;
         const effectiveUnit = custInfo ? custInfo.unit : p.unit;
-        const avail = inventoryByProduct.get(p.id)?.currentQty || 0;
+        const avail = activeInventoryByProduct.get(p.id)?.currentQty || 0;
+        const stockLabel = avail <= 0 ? 'Stok 0 (HABIS)' : `Stok ${formatNumber(avail)}`;
         return {
           value: p.id,
           label: p.name,
-          badge: `${effectiveUnit} • Stok ${formatNumber(avail)}`,
+          badge: `${effectiveUnit} • ${stockLabel}`,
           sublabel: `${p.code} • ${custInfo?.fromCustomer ? 'Harga Customer' : 'Katalog'} ${formatRupiah(effectivePrice)}/${effectiveUnit}`,
           imageUrl: p.imageUrl,
           searchText: `${p.code} ${p.name} ${effectiveUnit} ${p.category}`,
@@ -172,7 +186,7 @@ export function OrdersPage({
       });
     }
     return res;
-  }, [productsByCategory, customerName, db.customerPrices, inventoryByProduct]);
+  }, [productsByCategory, customerName, db.customerPrices, activeInventoryByProduct]);
 
   const customerSelectOptions = useMemo<SelectOption[]>(
     () =>
@@ -208,12 +222,6 @@ export function OrdersPage({
     if (department && !set.has(department)) set.add(department);
     return Array.from(set);
   }, [db.customers, db.departments, customerName, department]);
-
-  const nextPrNumber = () => {
-    const ym = todayISO().slice(0, 7).replace('-', '');
-    const count = db.orders.length + 1;
-    return `PR-${ym}-${String(count).padStart(3, '0')}`;
-  };
 
   const previewInvoiceNumber = useMemo(() => {
     const maxSeq = db.orders.reduce((max, o, idx) => Math.max(max, o.invoiceSeq || idx + 1), 0);
@@ -316,12 +324,13 @@ export function OrdersPage({
     priceFromCustomer: false,
     buyerPic: '',
     fulfillmentStatus: 'PENDING',
+    shortfallNote: '',
   });
 
   const openCreateModal = () => {
     setEditingOrder(null);
     setNoPo('');
-    setNoPr(nextPrNumber());
+    setNoPr('');
     setOrderDate(todayISO());
     setCustomerName('');
     setCustomerAddress('');
@@ -354,6 +363,7 @@ export function OrdersPage({
         priceFromCustomer: false,
         buyerPic: item.buyerPic || order.pic,
         fulfillmentStatus: item.fulfillmentStatus || 'PENDING',
+        shortfallNote: item.shortfallNote || '',
       }))
     );
     setFormOpen(true);
@@ -418,6 +428,40 @@ export function OrdersPage({
     );
   };
 
+  const lineStockValidation = useMemo(() => {
+    const requestedByProduct = new Map<string, number>();
+    const zeroStockIds = new Set<string>();
+    for (const l of lines) {
+      if (!l.productId || l.fulfillmentStatus === 'CANCELED') continue;
+      const avail = Math.max(0, Number((activeInventoryByProduct.get(l.productId)?.currentQty || 0).toFixed(4)));
+      if (avail <= 0) zeroStockIds.add(l.productId);
+      const q = Number(l.qty) || 0;
+      if (q > 0) {
+        requestedByProduct.set(
+          l.productId,
+          Number(((requestedByProduct.get(l.productId) || 0) + q).toFixed(4))
+        );
+      }
+    }
+    const items = lines
+      .filter((l) => l.productId && l.qty > 0 && l.fulfillmentStatus !== 'CANCELED')
+      .map((l) => {
+        const prod = db.products.find((p) => p.id === l.productId);
+        return {
+          productId: l.productId,
+          productName: prod?.name || 'Barang',
+          unit: l.unit || prod?.unit || '',
+          qty: Number(l.qty) || 0,
+          fulfillmentStatus: l.fulfillmentStatus,
+        };
+      });
+    const check = validateOrderStockAvailability(db, {
+      id: editingOrder?.id,
+      items,
+    });
+    return { requestedByProduct, zeroStockIds, check };
+  }, [lines, db, editingOrder, activeInventoryByProduct]);
+
   const grandTotal = useMemo(
     () =>
       lines
@@ -428,8 +472,8 @@ export function OrdersPage({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!noPo.trim() || !noPr.trim() || !customerName.trim() || !department.trim() || !pic.trim()) {
-      alert('Mohon lengkapi No. PO, No. PR, Nama Pemesan, Departemen, dan PIC.');
+    if (!noPo.trim() || !customerName.trim() || !department.trim() || !pic.trim()) {
+      alert('Mohon lengkapi No. PO, Nama Pemesan, Departemen, dan PIC.');
       return;
     }
     const validItems: OrderLineItem[] = lines
@@ -450,11 +494,21 @@ export function OrdersPage({
           subtotal: price * qty,
           buyerPic: l.buyerPic.trim() || pic.trim(),
           fulfillmentStatus: l.fulfillmentStatus || 'PENDING',
+          shortfallNote: l.shortfallNote.trim() || undefined,
         };
       });
 
     if (validItems.length === 0) {
       alert('Tambahkan minimal 1 rincian barang dengan Qty > 0.');
+      return;
+    }
+
+    const stockCheck = validateOrderStockAvailability(db, {
+      id: editingOrder?.id,
+      items: validItems,
+    });
+    if (!stockCheck.ok) {
+      alert(stockCheck.message);
       return;
     }
 
@@ -486,6 +540,8 @@ export function OrdersPage({
         await onCreateOrder(payload);
       }
       setFormOpen(false);
+    } catch {
+      return;
     } finally {
       setSaving(false);
     }
@@ -607,6 +663,14 @@ export function OrdersPage({
       );
       return;
     }
+    const shipStockCheck = validateOrderStockAvailability(db, {
+      id: fulfillOrder.id,
+      items: fulfillItems,
+    });
+    if (!shipStockCheck.ok) {
+      alert(shipStockCheck.message);
+      return;
+    }
     setFulfillSaving(true);
     try {
       const deliveryDate = shipDate || todayISO();
@@ -635,6 +699,8 @@ export function OrdersPage({
       };
       setFulfillOrder(null);
       setSjOrder(shippedSnapshot);
+    } catch {
+      return;
     } finally {
       setFulfillSaving(false);
     }
@@ -955,8 +1021,8 @@ export function OrdersPage({
             <button
               type="submit"
               form="order-form"
-              disabled={saving}
-              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-50 cursor-pointer"
+              disabled={saving || !lineStockValidation.check.ok || lineStockValidation.zeroStockIds.size > 0}
+              className="px-5 py-2 text-sm font-semibold rounded-xl bg-[#059669] text-white hover:bg-[#047857] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {saving ? 'Menyimpan...' : editingOrder ? 'Simpan Perubahan' : 'Simpan Pesanan (Belum Kirim)'}
             </button>
@@ -979,16 +1045,16 @@ export function OrdersPage({
             </div>
             <div>
               <label className="flex items-center justify-between text-xs font-semibold text-[#64748B] mb-1">
-                <span>No. PR (Acuan Pembayaran) *</span>
-                <span className="px-1.5 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] text-[9px] font-bold">
-                  AUTO
+                <span>No. PR (Opsional)</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-[#F1F5F9] text-[#64748B] text-[9px] font-bold">
+                  OPSIONAL
                 </span>
               </label>
               <input
-                required
                 value={noPr}
                 onChange={(e) => setNoPr(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono rounded-xl border font-semibold field-auto"
+                placeholder="Kosongkan jika belum ada..."
+                className="w-full px-3 py-2 text-sm font-mono rounded-xl border border-[#CBD5E1] bg-white"
               />
             </div>
             <div>
@@ -1134,13 +1200,14 @@ export function OrdersPage({
                     <th className="py-2.5 px-2 text-left w-[112px]">Satuan</th>
                     <th className="py-2.5 px-2 text-right w-[142px]">Harga Jual</th>
                     <th className="py-2.5 px-2 text-right w-[120px]">Subtotal</th>
+                    <th className="py-2.5 px-2 text-left min-w-[165px]">Keterangan</th>
                     <th className="py-2.5 px-2 w-10"></th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9]">
                   {lines.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 px-4 text-center text-xs text-[#64748B]">
+                      <td colSpan={9} className="py-8 px-4 text-center text-xs text-[#64748B]">
                         Belum ada barang dipilih. Klik tombol{' '}
                         <strong className="text-[#047857]">+ Sayur</strong>,{' '}
                         <strong className="text-[#B45309]">+ Buah</strong>, atau{' '}
@@ -1150,9 +1217,20 @@ export function OrdersPage({
                   ) : (
                     lines.map((line, idx) => {
                       const subtotal = (Number(line.qty) || 0) * (Number(line.catalogPrice) || 0);
+                      const availStock = line.productId
+                        ? Math.max(0, Number((activeInventoryByProduct.get(line.productId)?.currentQty || 0).toFixed(4)))
+                        : 0;
+                      const totalReq = line.productId
+                        ? lineStockValidation.requestedByProduct.get(line.productId) || 0
+                        : 0;
+                      const isZeroStock = !!line.productId && availStock <= 0;
+                      const isOverStock = !!line.productId && !isZeroStock && totalReq > availStock + 1e-6;
                       return (
-                        <tr key={line.id}>
-                          <td className="p-2">
+                        <tr
+                          key={line.id}
+                          className={isZeroStock || isOverStock ? 'bg-[#FEF2F2]/60' : undefined}
+                        >
+                          <td className="p-2 align-top">
                             <SearchableSelect
                               compact
                               searchable={false}
@@ -1164,7 +1242,7 @@ export function OrdersPage({
                               }
                             />
                           </td>
-                          <td className="p-2">
+                          <td className="p-2 align-top">
                             <SearchableSelect
                               compact
                               disabled={!line.category}
@@ -1178,8 +1256,21 @@ export function OrdersPage({
                               }
                               searchPlaceholder="Ketik nama barang..."
                             />
+                            {line.productId && (
+                              <p
+                                className={`mt-1 text-[10px] font-semibold leading-tight ${
+                                  isZeroStock || isOverStock ? 'text-[#DC2626]' : 'text-[#059669]'
+                                }`}
+                              >
+                                {isZeroStock
+                                  ? `Stok sistem 0 ${line.unit} — kosong, input/belanja stok dulu!`
+                                  : isOverStock
+                                    ? `Stok ${formatNumber(availStock)} ${line.unit} tidak cukup (total pesan ${formatNumber(totalReq)} ${line.unit})`
+                                    : `Stok tersedia: ${formatNumber(availStock)} ${line.unit}`}
+                              </p>
+                            )}
                           </td>
-                          <td className="p-2">
+                          <td className="p-2 align-top">
                             <SearchableSelect
                               compact
                               allowClear
@@ -1192,17 +1283,19 @@ export function OrdersPage({
                               searchPlaceholder="Cari atau ketik nama PIC..."
                             />
                           </td>
-                          <td className="p-2">
+                          <td className="p-2 align-top">
                             <DecimalInput
                               min={0}
                               allowBlankZero
                               placeholder="0"
                               value={line.qty}
                               onChange={(val) => updateLine(idx, { qty: val })}
-                              className="w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border border-[#CBD5E1] bg-white tabular-nums font-semibold"
+                              className={`w-full px-2.5 py-1.5 text-xs font-mono text-right rounded-xl border bg-white tabular-nums font-semibold ${
+                                isZeroStock || isOverStock ? 'border-[#EF4444] text-[#DC2626]' : 'border-[#CBD5E1]'
+                              }`}
                             />
                           </td>
-                          <td className="p-2">
+                          <td className="p-2 align-top">
                             <div
                               title="Satuan otomatis mengikuti pengaturan katalog / harga customer"
                               className={`w-full px-2.5 py-1.5 text-xs text-center font-semibold rounded-xl border select-none ${
@@ -1214,7 +1307,7 @@ export function OrdersPage({
                               {line.unit || 'Otomatis'}
                             </div>
                           </td>
-                          <td className="p-2">
+                          <td className="p-2 align-top">
                             <CurrencyInput
                               compact
                               allowBlankZero
@@ -1225,10 +1318,21 @@ export function OrdersPage({
                               }
                             />
                           </td>
-                          <td className="p-2 text-right font-mono font-bold text-[#0F172A] tabular-nums whitespace-nowrap text-xs">
+                          <td className="p-2 align-top text-right font-mono font-bold text-[#0F172A] tabular-nums whitespace-nowrap text-xs pt-3.5">
                             {formatRupiah(subtotal)}
                           </td>
-                          <td className="p-2 text-center">
+                          <td className="p-2 align-top">
+                            <input
+                              type="text"
+                              value={line.shortfallNote}
+                              onChange={(e) =>
+                                updateLine(idx, { shortfallNote: e.target.value })
+                              }
+                              placeholder="Tulis keterangan..."
+                              className="w-full min-w-[140px] px-2.5 py-1.5 text-xs rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] placeholder:text-[#94A3B8]"
+                            />
+                          </td>
+                          <td className="p-2 align-top text-center">
                             <button
                               type="button"
                               onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
@@ -1244,6 +1348,20 @@ export function OrdersPage({
                 </tbody>
               </table>
             </div>
+
+            {(!lineStockValidation.check.ok || lineStockValidation.zeroStockIds.size > 0) && (
+              <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] flex items-start gap-2.5 text-xs">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Pesanan belum bisa disimpan — stok sistem tidak cukup / kosong</p>
+                  <p className="mt-0.5">
+                    {!lineStockValidation.check.ok
+                      ? lineStockValidation.check.message
+                      : 'Terdapat barang dengan stok sistem 0. Hapus baris tersebut atau input stok / belanja stok terlebih dahulu.'}
+                  </p>
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#0F172A] text-white rounded-2xl px-6 py-4">
               <div>
@@ -1610,6 +1728,7 @@ export function OrdersPage({
                     <th className="py-2.5 px-3 text-center">Satuan</th>
                     <th className="py-2.5 px-3 text-right">Harga</th>
                     <th className="py-2.5 px-3 text-right">Subtotal</th>
+                    <th className="py-2.5 px-3 text-left">Keterangan</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9]">
@@ -1643,6 +1762,9 @@ export function OrdersPage({
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums">
                         {formatRupiah(item.subtotal)}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-[#64748B]">
+                        {item.shortfallNote || '-'}
                       </td>
                     </tr>
                   ))}

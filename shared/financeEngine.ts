@@ -8,7 +8,7 @@ import type {
   PurchasePaymentSummary,
   StockMovement,
 } from './types';
-import { startOfMonthISO } from './formatters';
+import { startOfMonthISO, formatNumber } from './formatters';
 
 interface ChronologicalStockEvent {
   date: string;
@@ -633,6 +633,93 @@ export function computeCashFlow(
     netCashChange,
     closingCash,
     cashByMethod,
+  };
+}
+
+export interface OrderStockShortage {
+  productId: string;
+  productName: string;
+  unit: string;
+  available: number;
+  requested: number;
+  shortfall: number;
+}
+
+export function validateOrderStockAvailability(
+  db: DatabaseState,
+  candidate: {
+    id?: string;
+    items?: Array<{
+      productId: string;
+      productName: string;
+      unit: string;
+      qty: number;
+      fulfillmentStatus?: string;
+    }>;
+  }
+): { ok: true } | { ok: false; message: string; shortages: OrderStockShortage[] } {
+  const items = candidate.items || [];
+  const requestedByProduct = new Map<
+    string,
+    { productName: string; unit: string; requested: number }
+  >();
+
+  for (const item of items) {
+    if (!item.productId) continue;
+    if (item.fulfillmentStatus === 'CANCELED') continue;
+    const qty = Number(item.qty) || 0;
+    if (qty <= 0) continue;
+    const prev = requestedByProduct.get(item.productId);
+    if (prev) {
+      prev.requested = Number((prev.requested + qty).toFixed(4));
+    } else {
+      requestedByProduct.set(item.productId, {
+        productName: item.productName || 'Barang',
+        unit: item.unit || '',
+        requested: Number(qty.toFixed(4)),
+      });
+    }
+  }
+
+  if (requestedByProduct.size === 0) return { ok: true };
+
+  const scopedDb: DatabaseState = candidate.id
+    ? { ...db, orders: db.orders.filter((o) => o.id !== candidate.id) }
+    : db;
+  const fifo = computeFifoInventory(scopedDb);
+
+  const shortages: OrderStockShortage[] = [];
+  for (const [productId, req] of requestedByProduct) {
+    const inv = fifo.inventoryByProduct.get(productId);
+    const available = Math.max(0, Number((inv?.currentQty || 0).toFixed(4)));
+    if (available <= 0 || req.requested > available + 1e-6) {
+      const prod = db.products.find((p) => p.id === productId);
+      const unit = req.unit || prod?.unit || '';
+      const productName = req.productName || prod?.name || 'Barang';
+      shortages.push({
+        productId,
+        productName,
+        unit,
+        available,
+        requested: req.requested,
+        shortfall: Number((req.requested - available).toFixed(4)),
+      });
+    }
+  }
+
+  if (shortages.length === 0) return { ok: true };
+
+  const details = shortages.slice(0, 3).map((s) =>
+    s.available <= 0
+      ? `${s.productName} (stok 0 ${s.unit})`
+      : `${s.productName} (stok ${formatNumber(s.available)} ${s.unit}, butuh ${formatNumber(s.requested)} ${s.unit})`
+  );
+  const moreNote = shortages.length > 3 ? ` dan ${shortages.length - 3} barang lainnya` : '';
+
+  return {
+    ok: false,
+    shortages,
+    message: `Stok sistem tidak mencukupi / kosong: ${details.join(', ')}${moreNote}. Silakan input stok atau belanja stok terlebih dahulu.`,
   };
 }
 

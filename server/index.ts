@@ -16,11 +16,13 @@ import {
   isMasterRole,
   normalizeProductName,
   type DatabaseState,
+  type OrderLineItem,
   type PaymentRecord,
   type StoreProfile,
   type SupplierPaymentRecord,
   type UserAccount,
 } from '../shared/types';
+import { validateOrderStockAvailability } from '../shared/financeEngine';
 import { generateInvoiceNumber, generateSuratJalanNumber } from '../shared/formatters';
 import {
   checkSupabaseHealth,
@@ -1049,6 +1051,15 @@ function registerCollectionRoutes(key: CollectionKey) {
       if (key === 'users') {
         await enforceSingleMasterUserRules(sb, actor, req.trace?.actorId, 'create', undefined, payload);
       }
+      if (key === 'orders') {
+        const checkState = sb ? await loadStateFromSupabase(sb) : loadDatabase();
+        const stockCheck = validateOrderStockAvailability(checkState, {
+          items: Array.isArray(payload.items) ? (payload.items as OrderLineItem[]) : [],
+        });
+        if (!stockCheck.ok) {
+          throw new HttpApiError(400, stockCheck.message, { shortages: stockCheck.shortages }, 'INSUFFICIENT_STOCK');
+        }
+      }
       let created: Record<string, unknown>;
 
       if (sb) {
@@ -1081,6 +1092,9 @@ function registerCollectionRoutes(key: CollectionKey) {
             const maxSeq = draft.orders.reduce((max, o, idx) => Math.max(max, o.invoiceSeq || idx + 1), 0);
             const nextSeq = Number(payload.invoiceSeq) || maxSeq + 1;
             newItem.invoiceSeq = nextSeq;
+            if (!String(payload.noPr || '').trim()) {
+              newItem.noPr = `NO-PR-${nextSeq}`;
+            }
             newItem.invoiceNumber = generateInvoiceNumber(
               String(payload.customerName || 'UMUM'),
               nextSeq,
@@ -1196,6 +1210,44 @@ function registerCollectionRoutes(key: CollectionKey) {
       if (key === 'users') {
         await enforceSingleMasterUserRules(sb, actor, req.trace?.actorId, 'update', id, payload);
       }
+      if (key === 'orders') {
+        const checkState = sb ? await loadStateFromSupabase(sb) : loadDatabase();
+        const prevOrder = checkState.orders.find((o) => o.id === id);
+        const nextStatus =
+          payload.deliveryStatus !== undefined
+            ? String(payload.deliveryStatus)
+            : prevOrder?.deliveryStatus || 'DRAFT';
+        const nextItems = Array.isArray(payload.items)
+          ? (payload.items as OrderLineItem[])
+          : prevOrder?.items || [];
+        const isShipping = nextStatus === 'SHIPPED';
+        const prevQtyByProd = new Map<string, number>();
+        for (const it of prevOrder?.items || []) {
+          if (it.fulfillmentStatus === 'CANCELED') continue;
+          prevQtyByProd.set(it.productId, (prevQtyByProd.get(it.productId) || 0) + (Number(it.qty) || 0));
+        }
+        const nextQtyByProd = new Map<string, number>();
+        for (const it of nextItems) {
+          if (it.fulfillmentStatus === 'CANCELED') continue;
+          nextQtyByProd.set(it.productId, (nextQtyByProd.get(it.productId) || 0) + (Number(it.qty) || 0));
+        }
+        let qtyIncreased = false;
+        for (const [pid, nq] of nextQtyByProd) {
+          if (nq > (prevQtyByProd.get(pid) || 0) + 1e-6) {
+            qtyIncreased = true;
+            break;
+          }
+        }
+        if (isShipping || qtyIncreased) {
+          const stockCheck = validateOrderStockAvailability(checkState, {
+            id,
+            items: nextItems,
+          });
+          if (!stockCheck.ok) {
+            throw new HttpApiError(400, stockCheck.message, { shortages: stockCheck.shortages }, 'INSUFFICIENT_STOCK');
+          }
+        }
+      }
 
       let beforeRec: Record<string, unknown>;
       let afterRec: Record<string, unknown>;
@@ -1244,6 +1296,9 @@ function registerCollectionRoutes(key: CollectionKey) {
             const ord = updated as unknown as DatabaseState['orders'][number];
             const seq = ord.invoiceSeq || idx + 1;
             ord.invoiceSeq = seq;
+            if (!String(ord.noPr || '').trim()) {
+              ord.noPr = `NO-PR-${seq}`;
+            }
             ord.invoiceNumber = generateInvoiceNumber(ord.customerName, seq, ord.orderDate);
             if (ord.deliveryStatus === 'SHIPPED' && !ord.suratJalanNumber) {
               ord.suratJalanNumber = generateSuratJalanNumber(

@@ -33,9 +33,11 @@ import {
 import {
   isMasterRole,
   type DatabaseState,
+  type OrderLineItem,
   type StoreProfile,
   type UserAccount,
 } from '../../shared/types';
+import { validateOrderStockAvailability } from '../../shared/financeEngine';
 import {
   checkWorkerSupabaseHealth,
   createEmptyWorkerDatabaseState,
@@ -1048,6 +1050,15 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           if (key === 'users') {
             await enforceSingleMasterUserRules(sb, master, 'create', undefined, payload);
           }
+          if (key === 'orders') {
+            const checkState = await loadStateFromSupabase(sb);
+            const stockCheck = validateOrderStockAvailability(checkState, {
+              items: Array.isArray(payload.items) ? (payload.items as OrderLineItem[]) : [],
+            });
+            if (!stockCheck.ok) {
+              throw new HttpApiError(400, stockCheck.message, { shortages: stockCheck.shortages });
+            }
+          }
 
           const created = (await createCollectionItemInSupabase(
             sb,
@@ -1123,6 +1134,44 @@ export async function onRequest(context: PagesEventContext<WorkerEnv>): Promise<
           }
           if (key === 'users') {
             await enforceSingleMasterUserRules(sb, master, 'update', id, payload);
+          }
+          if (key === 'orders') {
+            const checkState = await loadStateFromSupabase(sb);
+            const prevOrder = checkState.orders.find((o) => o.id === id);
+            const nextStatus =
+              payload.deliveryStatus !== undefined
+                ? String(payload.deliveryStatus)
+                : prevOrder?.deliveryStatus || 'DRAFT';
+            const nextItems = Array.isArray(payload.items)
+              ? (payload.items as OrderLineItem[])
+              : prevOrder?.items || [];
+            const isShipping = nextStatus === 'SHIPPED';
+            const prevQtyByProd = new Map<string, number>();
+            for (const it of prevOrder?.items || []) {
+              if (it.fulfillmentStatus === 'CANCELED') continue;
+              prevQtyByProd.set(it.productId, (prevQtyByProd.get(it.productId) || 0) + (Number(it.qty) || 0));
+            }
+            const nextQtyByProd = new Map<string, number>();
+            for (const it of nextItems) {
+              if (it.fulfillmentStatus === 'CANCELED') continue;
+              nextQtyByProd.set(it.productId, (nextQtyByProd.get(it.productId) || 0) + (Number(it.qty) || 0));
+            }
+            let qtyIncreased = false;
+            for (const [pid, nq] of nextQtyByProd) {
+              if (nq > (prevQtyByProd.get(pid) || 0) + 1e-6) {
+                qtyIncreased = true;
+                break;
+              }
+            }
+            if (isShipping || qtyIncreased) {
+              const stockCheck = validateOrderStockAvailability(checkState, {
+                id,
+                items: nextItems,
+              });
+              if (!stockCheck.ok) {
+                throw new HttpApiError(400, stockCheck.message, { shortages: stockCheck.shortages });
+              }
+            }
           }
 
           const { before: beforeRec, after: afterRec } = await updateCollectionItemInSupabase(

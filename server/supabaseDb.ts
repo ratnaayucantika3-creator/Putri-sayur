@@ -1297,6 +1297,8 @@ export async function createCollectionItemInSupabase(
       const nextSeq = num(payload.invoiceSeq, 0) || num(maxRow?.invoice_seq, 0) + 1;
       const customerName = String(payload.customerName || 'UMUM');
       const orderDate = requiredDate(payload.orderDate);
+      const rawNoPr = String(payload.noPr || '').trim();
+      const noPr = rawNoPr || `NO-PR-${nextSeq}`;
       const invoiceNumber =
         typeof payload.invoiceNumber === 'string' && payload.invoiceNumber.trim()
           ? payload.invoiceNumber.trim()
@@ -1318,7 +1320,7 @@ export async function createCollectionItemInSupabase(
         invoice_seq: nextSeq,
         invoice_number: invoiceNumber,
         no_po: String(payload.noPo || ''),
-        no_pr: String(payload.noPr || ''),
+        no_pr: noPr,
         order_date: orderDate,
         customer_name: customerName,
         customer_address: nullableText(payload.customerAddress),
@@ -1901,7 +1903,10 @@ export async function updateCollectionItemInSupabase(
       const orderDate = payload.orderDate !== undefined ? requiredDate(payload.orderDate) : prev.orderDate;
       const invoiceNumber = generateInvoiceNumber(customerName, seq, orderDate);
       const noPo = payload.noPo !== undefined ? String(payload.noPo) : prev.noPo;
-      const noPr = payload.noPr !== undefined ? String(payload.noPr) : prev.noPr;
+      const noPr =
+        payload.noPr !== undefined
+          ? String(payload.noPr || '').trim() || `NO-PR-${seq}`
+          : prev.noPr || `NO-PR-${seq}`;
 
       const replaceItems = Array.isArray(payload.items);
       const rawItems = replaceItems ? (payload.items as OrderLineItem[]) : prev.items;

@@ -134,6 +134,7 @@ export function SuratJalanModal({
               <th className="border border-black py-2 px-2.5 text-right w-20">Qty</th>
               <th className="border border-black py-2 px-2.5 text-center w-20">Satuan</th>
               <th className="border border-black py-2 px-2.5 text-left">PIC Pembeli</th>
+              <th className="border border-black py-2 px-2.5 text-left">Keterangan</th>
               <th className="border border-black py-2 px-2.5 text-center w-16">Cek Fisik</th>
             </tr>
           </thead>
@@ -148,6 +149,7 @@ export function SuratJalanModal({
                 </td>
                 <td className="border border-black py-2 px-2.5 text-center">{item.unit}</td>
                 <td className="border border-black py-2 px-2.5">{item.buyerPic || order.pic}</td>
+                <td className="border border-black py-2 px-2.5">{item.shortfallNote || '-'}</td>
                 <td className="border border-black py-2 px-2.5 text-center font-mono">[ &nbsp; ]</td>
               </tr>
             ))}

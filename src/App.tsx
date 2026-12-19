@@ -302,7 +302,8 @@ export function App() {
   const handleCreate = async (
     col: CollectionKey,
     data: Record<string, unknown>,
-    msg = 'Data baru berhasil disimpan'
+    msg = 'Data baru berhasil disimpan',
+    rethrow = false
   ) => {
     try {
       const created = await api.createItem<Record<string, unknown>>(col, data);
@@ -311,6 +312,7 @@ export function App() {
       showPopup('create', msg, { undoTxId: txId });
     } catch (err) {
       showPopup('error', err instanceof Error ? err.message : 'Gagal menyimpan data.');
+      if (rethrow) throw err;
     }
   };
 
@@ -318,7 +320,8 @@ export function App() {
     col: CollectionKey,
     id: string,
     data: Record<string, unknown>,
-    msg = 'Perubahan data berhasil disimpan'
+    msg = 'Perubahan data berhasil disimpan',
+    rethrow = false
   ) => {
     try {
       const updated = await api.updateItem<Record<string, unknown>>(col, id, data);
@@ -327,6 +330,7 @@ export function App() {
       showPopup('update', msg, { undoTxId: txId });
     } catch (err) {
       showPopup('error', err instanceof Error ? err.message : 'Gagal memperbarui data.');
+      if (rethrow) throw err;
     }
   };
 
@@ -718,7 +722,8 @@ export function App() {
                 handleCreate(
                   'orders',
                   o as Record<string, unknown>,
-                  'Pesanan baru berhasil disimpan'
+                  'Pesanan baru berhasil disimpan',
+                  true
                 )
               }
               onUpdateOrder={(id, o: Partial<SalesOrder>) =>
@@ -726,7 +731,8 @@ export function App() {
                   'orders',
                   id,
                   o as Record<string, unknown>,
-                  'Pesanan berhasil diperbarui'
+                  'Pesanan berhasil diperbarui',
+                  true
                 )
               }
               onDeleteOrder={(id) =>

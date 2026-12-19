@@ -158,7 +158,8 @@ export function InvoiceModal({
                 <th className="py-2.5 px-3 text-right w-32 border-r border-neutral-700">
                   Harga Satuan
                 </th>
-                <th className="py-2.5 px-3 text-right w-36">Subtotal</th>
+                <th className="py-2.5 px-3 text-right w-32 border-r border-neutral-700">Subtotal</th>
+                <th className="py-2.5 px-3 text-left">Keterangan</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-300">
@@ -182,8 +183,11 @@ export function InvoiceModal({
                   <td className="py-2 px-3 text-right font-mono tabular-nums text-neutral-800 border-r border-neutral-200">
                     {formatRupiah(item.catalogPrice)}
                   </td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-black">
+                  <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-black border-r border-neutral-200">
                     {formatRupiah(item.subtotal)}
+                  </td>
+                  <td className="py-2 px-3 text-left text-neutral-700">
+                    {item.shortfallNote || '-'}
                   </td>
                 </tr>
               ))}
