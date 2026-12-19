@@ -475,6 +475,38 @@ function mapOpnameFromRow(row: Record<string, unknown>, items: StockOpnameItem[]
   };
 }
 
+async function fetchAllTableRows(
+  sb: SupabaseClient,
+  table: string,
+  orderBy: string
+): Promise<{
+  data: Array<Record<string, unknown>>;
+  error: { code?: string; message: string; details?: string | null } | null;
+}> {
+  const pageSize = 1000;
+  const rows: Array<Record<string, unknown>> = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await sb
+      .from(table)
+      .select('*')
+      .order(orderBy, { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      return { data: [], error };
+    }
+    if (!data || data.length === 0) break;
+    rows.push(...(data as Array<Record<string, unknown>>));
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return { data: rows, error: null };
+}
+
 export async function loadStateFromSupabase(
   sb: SupabaseClient,
   bypassCache = false
@@ -517,9 +549,9 @@ export async function loadStateFromSupabase(
       sb.from('pics').select('*').order('created_at', { ascending: true }),
       sb.from('payment_methods').select('*').order('created_at', { ascending: true }),
       sb.from('customers').select('*').order('created_at', { ascending: true }),
-      sb.from('customer_product_prices').select('*').order('customer_name', { ascending: true }),
+      fetchAllTableRows(sb, 'customer_product_prices', 'customer_name'),
       sb.from('suppliers').select('*').order('created_at', { ascending: true }),
-      sb.from('products').select('*').order('code', { ascending: true }),
+      fetchAllTableRows(sb, 'products', 'code'),
       sb.from('sales_orders').select('*').order('created_at', { ascending: true }),
       sb.from('sales_order_items').select('*'),
       sb.from('customer_payments').select('*').order('created_at', { ascending: true }),
@@ -650,7 +682,7 @@ export async function listCollectionFromSupabase(sb: SupabaseClient, key: Collec
       return (rows || []).map(mapCustomerFromRow);
     }
     case 'customerPrices': {
-      const res = await sb.from('customer_product_prices').select('*').order('customer_name', { ascending: true });
+      const res = await fetchAllTableRows(sb, 'customer_product_prices', 'customer_name');
       if (res.error) {
         if (isMissingTableOrColError(res.error)) return loadOverlayCustomerPrices();
         assertOk(res, 'List customer_product_prices');
@@ -666,7 +698,10 @@ export async function listCollectionFromSupabase(sb: SupabaseClient, key: Collec
       return (rows || []).map(mapUserFromRow);
     }
     case 'products': {
-      const rows = assertOk(await sb.from('products').select('*').order('code', { ascending: true }), 'List products');
+      const rows = assertOk(
+        await fetchAllTableRows(sb, 'products', 'code'),
+        'List products'
+      );
       return (rows || []).map(mapProductFromRow);
     }
     case 'payments': {
